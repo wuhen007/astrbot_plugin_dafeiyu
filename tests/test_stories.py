@@ -29,7 +29,7 @@ def test_adventure_owner_cost_collection_and_replay(pond):
     assert result.ok and len(STORIES) == 12
     pond.state.pending_adventure["story"] = "crab"
     energy = pond.state.fish.energy
-    token = pond.state.pending_adventure["token"]
+    token = pond.state.pending_adventure["button_token"]
     assert not choose(pond, "帮忙", "b").ok
     assert not choose(pond, "帮忙@old").ok
     assert not choose(pond, "随便").ok
@@ -183,7 +183,7 @@ def test_story_unlock_filters_pool_and_expired_button(pond):
     pond.rng = PickLast()
     pond.handle("a", "a", "奇遇")
     assert pond.state.pending_adventure["story"] != "crab_return"
-    old_token = pond.state.pending_adventure["token"]
+    old_token = pond.state.pending_adventure["button_token"]
     choose(pond, "绕行")
     pond.state.story_flags.append("crab_helped")
     pond.test_now[0] += 86400

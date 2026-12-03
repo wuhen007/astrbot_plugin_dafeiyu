@@ -99,10 +99,12 @@ _SAFE_BARE_ALIASES = {"投喂", "加餐", "逗鱼", "净水", "玩耍", "称重"
 _ALIAS_NAMES = _SAFE_BARE_ALIASES | {
     f"{prefix}{key}" for key in _BASE_CMDS for prefix in ("/", "#")
 }
-_ACTION_RE = re.compile("(" + "|".join(re.escape(key) for key in _ACTION_KEYS) + ")")
-_NICK_ARG_RE = re.compile("(?:昵称|改名)\\s*(.+)$")
-_SHELL_RE = re.compile("玩耍\\s*([123①②③])")
 _BTN_PREFIX = "dfy:"
+_CALLBACK_PREFIX = "dfy:cb:"
+_CALLBACK_DATA_PREFIX = "dfycb:"
+_QQ_PATCH_TARGET = None
+_QQ_PATCH_ORIGINAL = None
+_QQ_PATCH_SHIM = None
 _NICK_TTL = 180.0  # 登记引导的有效期（秒），过期重新引导
 _NICK_CLEAN_INTERVAL = 60.0
 _NICK_MAX = 12
@@ -164,7 +166,7 @@ def _sender_name(event) -> str:
 
 _DIFF_SCALE = {"休闲": 0.7, "标准": 1.0, "硬核": 1.4}
 _BTN_TIMEOUT = 86400  # 指令按钮无过期需求，给足 24h；fallback_text 兜底
-_LABEL_MAX = 16
+_LABEL_MAX = 10
 _MAX_BTN_ROWS = 5  # QQ 内联键盘最多 5 行
 _MAX_BTN_PER_ROW = 3  # 手机端保持按钮宽度；按玩法显示上下文菜单
 
@@ -192,9 +194,7 @@ def _default_data_dir() -> Path:
 
 
 def _build_keyboard_locally(rows_components) -> dict:
-    """不经 encode_button_callback（其 SQLite 回调注册表在并发写时会发生
-    database is locked）直接构建 QQ 键盘 payload：我们的按钮全部是指令
-    按钮 type=2，data 即指令文本，无需注册表。"""
+    """本地构建 QQ 键盘，普通按钮发送指令，游历/奇遇以静默回调传递阶段标记。"""
     style_cls = getattr(Button, "Style", None)
     style_map = {}
     if style_cls is not None:
@@ -209,7 +209,12 @@ def _build_keyboard_locally(rows_components) -> dict:
         for btn in row.buttons:
             data = getattr(btn.action, "data", None) or {}
             cmd = str(data.get("cmd") or "")
-            label = str(btn.label)[:16]
+            label = str(btn.label)[:10]
+            callback_id = str(getattr(btn, "id", ""))
+            action_type = 1 if callback_id.startswith(_CALLBACK_PREFIX) else 2
+            callback_data = str(data.get("callback_data") or "")
+            if action_type == 1 and not callback_data:
+                callback_data = f"{_CALLBACK_DATA_PREFIX}{callback_id[len(_CALLBACK_PREFIX):]}"
             buttons.append(
                 {
                     "id": str(btn.id)[:64],
@@ -219,11 +224,13 @@ def _build_keyboard_locally(rows_components) -> dict:
                         "style": style_map.get(btn.style, 0),
                     },
                     "action": {
-                        "type": 2,
+                        "type": action_type,
                         "permission": {"type": 2},
-                        "data": cmd,
-                        "enter": True,
-                        "unsupport_tips": f"请直接发送：{cmd}",
+                        "data": callback_data if action_type == 1 else cmd,
+                        **({} if action_type == 1 else {
+                            "enter": True,
+                            "unsupport_tips": f"请直接发送：{cmd}",
+                        }),
                     },
                 }
             )
@@ -232,24 +239,57 @@ def _build_keyboard_locally(rows_components) -> dict:
 
 
 def _install_command_button_patch() -> bool:
-    """指令按钮方案：消息链里全部是「我们家的指令按钮」（data 含 cmd）时，
-    本地直接构建 QQ 键盘 payload（type=2，不写回调注册表数据库，规避
-    database is locked）；链里混有别家回调按钮时走原逻辑（适配器编码 token）。"""
+    """为肥鱼按钮直接构建 QQ 键盘，混有其他插件的按钮时使用已有解析器。"""
     try:
         from astrbot.core.platform.sources.qqofficial.qqofficial_message_event import (
             QQOfficialMessageEvent as Target,
         )
     except Exception:
         return False
+    global _QQ_PATCH_TARGET, _QQ_PATCH_ORIGINAL, _QQ_PATCH_SHIM
+    original = getattr(Target, "_parse_keyboard", None)
     if getattr(Target, "_dfy_cmd_patched", False):
-        return True
-    original = Target._parse_keyboard
+        if _QQ_PATCH_TARGET is Target and _QQ_PATCH_SHIM._dfy_active:
+            return True
+        # 旧版只在类上留了标记。外层包装器也可能捕获名为 original 的变量。
+        if (
+            getattr(original, "__globals__", {}).get("__name__") != __name__
+            or getattr(original, "__qualname__", None)
+            != "_install_command_button_patch.<locals>.shim"
+        ):
+            logger.warning("[肥鱼养成记] 旧版 QQ 键盘补丁外有其他包装器，请重启 AstrBot")
+            return False
+        previous = getattr(original, "_dfy_original", None)
+        if not callable(previous):
+            closure = getattr(original, "__closure__", None) or ()
+            freevars = getattr(getattr(original, "__code__", None), "co_freevars", ())
+            previous = next(
+                (
+                    cell.cell_contents
+                    for name, cell in zip(freevars, closure)
+                    if name == "original" and callable(cell.cell_contents)
+                ),
+                None,
+            )
+        if not callable(previous):
+            logger.warning(
+                "[肥鱼养成记] 检测到旧版 QQ 键盘补丁且无法恢复原方法；请重启 AstrBot"
+            )
+            return False
+        original = previous
+    if not callable(original):
+        logger.warning("[肥鱼养成记] QQ 适配器无 _parse_keyboard，跳过指令按钮补丁")
+        return False
 
     def shim(message_chain):
+        if not shim._dfy_active:
+            return original(message_chain)
         rows = [c for c in message_chain.chain if isinstance(c, ActionRow) and c.buttons]
         all_buttons = [b for r in rows for b in r.buttons]
         ours = bool(all_buttons) and all(
-            isinstance(getattr(b.action, "data", None), dict) and b.action.data.get("cmd")
+            str(getattr(b, "id", "")).startswith((_BTN_PREFIX, _CALLBACK_PREFIX))
+            and isinstance(getattr(b.action, "data", None), dict)
+            and (b.action.data.get("cmd") or b.action.data.get("callback_data"))
             for b in all_buttons
         )
         if ours:
@@ -261,9 +301,15 @@ def _install_command_button_patch() -> bool:
                 logger.warning(f"[dafeiyu-shim] 本地构建失败({e})，回退原逻辑")
         return original(message_chain)
 
+    shim._dfy_original = original
+    shim._dfy_active = True
+
     try:
         Target._parse_keyboard = staticmethod(shim)
         Target._dfy_cmd_patched = True
+        _QQ_PATCH_TARGET = Target
+        _QQ_PATCH_ORIGINAL = original
+        _QQ_PATCH_SHIM = shim
         return True
     except Exception:
         return False
@@ -340,7 +386,17 @@ class DaFeiYuPlugin(Star):
         )
 
     async def terminate(self):
-        pass
+        global _QQ_PATCH_TARGET, _QQ_PATCH_ORIGINAL, _QQ_PATCH_SHIM
+        if _QQ_PATCH_TARGET is None:
+            return
+        # 其他插件可能仍持有我们的补丁，停用后直接调用它原先捕获的方法。
+        _QQ_PATCH_SHIM._dfy_active = False
+        current = getattr(_QQ_PATCH_TARGET, "_parse_keyboard", None)
+        if current is _QQ_PATCH_SHIM:
+            _QQ_PATCH_TARGET._parse_keyboard = staticmethod(_QQ_PATCH_ORIGINAL)
+        if getattr(_QQ_PATCH_TARGET, "_dfy_cmd_patched", False):
+            delattr(_QQ_PATCH_TARGET, "_dfy_cmd_patched")
+        _QQ_PATCH_TARGET = _QQ_PATCH_ORIGINAL = _QQ_PATCH_SHIM = None
 
     # ------------------------------------------------------------ 内部
     def _get_pond(self, event) -> Pond:
@@ -392,6 +448,15 @@ class DaFeiYuPlugin(Star):
         "fishing": (["搞笑", "摸鱼"], ["钓", "鱼竿"]),
         "rescue": (["震惊", "无语"], ["救", "缠"]),
         "wish": (["卖萌"], ["愿", "星"]),
+        "guess": (["疑惑", "游戏"], ["猜", "数字", "答案"]),
+        "treasure": (["游戏", "开心"], ["寻宝", "宝箱", "接力"]),
+        "travel": (["出游", "开心"], ["游历", "旅行", "出发"]),
+        "adventure": (["出游", "卖萌"], ["奇遇", "冒险", "遇见"]),
+        "sports": (["运动", "开心"], ["比赛", "冲刺", "参赛"]),
+        "diary": (["开心", "卖萌"], ["日记", "回忆", "陪伴"]),
+        "rank": (["得意", "庆祝"], ["排行", "第一", "鱼友"]),
+        "more": (["疑惑", "开心"], ["更多", "鱼塘", "入口"]),
+        "build": (["开心", "得意"], ["建设", "鱼塘", "装饰"]),
     }
     _STICKER_TITLE_KEY = {
         "投喂": "feed",
@@ -408,26 +473,120 @@ class DaFeiYuPlugin(Star):
         "求援中": "rescue",
         "救援成功": "sign",
         "许愿池": "wish",
+        "猜鱼心思": "guess",
+        "换个数字": "guess",
+        "猜鱼结算": "guess",
+        "合力寻宝": "treasure",
+        "接力等你": "treasure",
+        "寻宝接力": "treasure",
+        "寻宝成功": "treasure",
+        "大肥鱼游历": "travel",
+        "平安返塘": "travel",
+        "隐藏游历：梁帝": "travel",
+        "奇遇归来": "adventure",
+        "请让发起者选择": "adventure",
+        "鱼塘运动会": "sports",
+        "大肥鱼的今日手记": "diary",
+        "贡献排行": "rank",
+        "今日小心愿": "wish",
+        "鱼塘周报 · 最近八期": "more",
+        "鱼塘小游戏": "more",
+        "鱼塘往事": "more",
+        "共建鱼塘": "build",
+        "更多功能": "more",
+        "日常互动": "more",
     }
 
     def _sticker_key(self, result) -> str:
         if result.event in ("panel", "graduated", "runaway", "need_nick"):
             return result.event
-        return self._STICKER_TITLE_KEY.get(result.title, "panel")
+        title = str(result.title or "")
+        key = self._STICKER_TITLE_KEY.get(title)
+        if key:
+            return key
+        if title.startswith("Token陪玩"):
+            return "play_open"
+        if title.startswith("鱼塘奇遇"):
+            return "adventure"
+        if title.startswith("套圈"):
+            return "play"
+        if title.startswith("鱼塘运动会") or title.endswith("选择训练策略"):
+            return "sports"
+        if "寻宝" in title:
+            return "treasure"
+        if "猜鱼" in title:
+            return "guess"
+        if "游历" in title or "返塘" in title:
+            return "travel"
+        if "奇遇" in title:
+            return "adventure"
+        if "运动会" in title:
+            return "sports"
+        if "日记" in title:
+            return "diary"
+        if "排行" in title:
+            return "rank"
+        if "更多" in title or "日常互动" in title:
+            return "more"
+        if "救援" in title or "解救" in title:
+            return "rescue"
+        text = " ".join([title, *(str(line) for line in result.lines or [])])
+        for markers, key in (
+            (("猜鱼", "猜中了", "数字"), "guess"),
+            (("寻宝", "宝箱接力"), "treasure"),
+            (("游历", "旅行路线"), "travel"),
+            (("奇遇", "冒险故事"), "adventure"),
+            (("Token陪玩", "套圈", "泡泡①", "泡泡②"), "play_open"),
+            (("救援", "解救", "脱困"), "rescue"),
+            (("运动会", "参赛策略"), "sports"),
+        ):
+            if any(marker in text for marker in markers):
+                return key
+        if result.event == "game_open":
+            return "play_open"
+        return "panel"
+
+    @staticmethod
+    def _sticker_outcome(result):
+        text = " ".join([str(result.title or ""), *(str(line) for line in result.lines or [])])
+        tags = []
+        keywords = []
+        for phrases, tag in (
+            (("开心", "高兴", "猜中了", "成功", "顺利", "奖励", "谢谢", "欢迎"), "开心"),
+            (("委屈", "难过", "没猜中", "失败", "用完", "不够", "离开", "低落", "失落"), "委屈"),
+            (("遇见", "发现", "突然", "意外", "惊喜", "梁帝", "宝箱"), "震惊"),
+            (("睡着", "打盹", "休息", "困", "歇会"), "睡觉"),
+            (("泡泡", "套圈"), "游戏"),
+            (("旅行", "游历", "出发", "路线", "回家"), "出游"),
+            (("运动会", "冲刺", "比赛", "参赛"), "运动"),
+            (("日记", "回忆", "陪伴", "今天"), "开心"),
+        ):
+            matched = [phrase for phrase in phrases if phrase in text]
+            if matched:
+                tags.append(tag)
+                keywords.extend(matched)
+        return tags, keywords
 
     def _get_sticker(self, result, pond: Pond):
-        """按指令/状态从贴图站挑一张；优先复用本地已缓存的贴图（减轻素材站
-        压力），挑选种子与状态绑定：同一状态稳定命中同一张。"""
+        """按互动类型、结果文案和鱼的状态从贴图站挑选语义相近的图片。"""
         if not self._sticker_enabled:
             return None
         try:
             key = self._sticker_key(result)
             tags, kws = self._STICKER_MAP.get(key, self._STICKER_MAP["panel"])
+            outcome_tags, outcome_keywords = self._sticker_outcome(result)
+            tags = list(dict.fromkeys([*tags, *outcome_tags]))
+            kws = list(dict.fromkeys([*kws, *outcome_keywords]))
             stickers = sticker_src.load_index(self._sticker_dir, self._sticker_api)
             if not stickers:
                 return None
             fish = pond.state.fish
-            seed = f"{key}|{round(fish.satiety)}|{round(fish.mood)}|{round(fish.weight)}"
+            content = " ".join([str(result.title or ""), *(str(line) for line in result.lines or [])])
+            content_hash = hashlib.sha1(content.encode("utf-8")).hexdigest()[:12]
+            seed = (
+                f"{key}|{content_hash}|{round(fish.satiety)}|"
+                f"{round(fish.mood)}|{round(fish.weight)}"
+            )
             manifest = sticker_src.load_manifest(self._sticker_dir)
             s = sticker_src.pick_sticker(
                 stickers, tags, kws, random.Random(seed), cached_urls=set(manifest)
@@ -466,8 +625,16 @@ class DaFeiYuPlugin(Star):
             act = rest[0] if rest else "养鱼"
             arg = rest[1] if len(rest) > 1 else None
             label = str(b.label)[:_LABEL_MAX]
-            ident = f"{_BTN_PREFIX}{act}|{arg or ''}|{label}"[:64]
-            items.append((ident, label, {"cmd": cmd, "act": act, "arg": arg}))
+            if act in {"游历", "奇遇"} and arg and "@" in arg:
+                choice, token = arg.split("@", 1)
+                ident = f"{_CALLBACK_PREFIX}{act}:{choice}@{token}"[:64]
+                callback_data = f"{_CALLBACK_DATA_PREFIX}{act}:{choice}@{token}"
+                items.append(
+                    (ident, label, {"cmd": f"/养鱼 {act} {choice}", "callback_data": callback_data})
+                )
+            else:
+                ident = f"{_BTN_PREFIX}{act}|{arg or ''}|{label}"[:64]
+                items.append((ident, label, {"cmd": cmd, "act": act, "arg": arg}))
         rows = []
         # QQ 官方键盘最多 5 行；固定 3 列，较少使用的入口由“更多”按需展开。
         if items:
@@ -551,7 +718,9 @@ class DaFeiYuPlugin(Star):
             elif pond.state.users.get(uid) and pond.state.users[uid].nick_set:
                 self._pending.pop((session, uid), None)
             # ① 贴图原图直发（不合成背景）；交互事件不发图
-            if self._send_image and Image is not None and event.get_button_interaction() is None:
+            get_interaction = getattr(event, "get_button_interaction", None)
+            interaction = get_interaction() if callable(get_interaction) else None
+            if self._send_image and Image is not None and interaction is None:
                 try:
                     image_key = hashlib.md5(session.encode("utf-8")).hexdigest()[:10]
                     if result.data.get("memorial"):
@@ -591,34 +760,30 @@ class DaFeiYuPlugin(Star):
 
     async def _yangyu(self, event):
         """「养鱼」及全部别名指令：从原文里解析子动作（兼容各种唤醒前缀）。"""
-        text = event.message_str or ""
-        logger.info("[肥鱼养成记] 收到指令 message_str=%r", text)
+        raw_text = (event.message_str or "").strip()
+        logger.info("[肥鱼养成记] 收到指令 message_str=%r", raw_text)
+        text = re.sub(r"^[/#]\s*", "", raw_text, count=1)
+        text = re.sub(r"^养鱼(?:\s+|$)", "", text, count=1).strip()
         sub, arg = "养鱼", None
-        m = _SHELL_RE.search(text)
-        act = _ACTION_RE.search(text)
-        if m:
-            sub, arg = "玩耍", m.group(1)
-        elif act:
-            sub = act.group(1)
-            if sub in ("昵称", "改名"):
-                m2 = _NICK_ARG_RE.search(text)
-                arg = m2.group(1).strip() if m2 else None
-            elif sub in (
-                "猜鱼",
-                "寻宝",
-                "奇遇",
-                "游历",
-                "更多",
-                "建设",
-                "装修",
-                "纪念册",
-                "合影",
-                "运动会",
-                "性格",
-                "委托",
-                "周报",
-            ):
-                arg = text[act.end() :].strip() or None
+        shell = re.fullmatch(r"玩耍\s*([123①②③])(?:@([0-9]+))?", text)
+        if shell:
+            sub = "玩耍"
+            arg = shell.group(1) + (f"@{shell.group(2)}" if shell.group(2) else "")
+        else:
+            for action in _ACTION_KEYS:
+                if text == action or re.match(rf"^{re.escape(action)}\s+", text):
+                    sub = action
+                    remainder = text[len(action) :].strip()
+                    if sub in ("昵称", "改名"):
+                        arg = remainder or None
+                    elif sub in {"玩耍", "救援"} and "@" in remainder:
+                        arg = remainder
+                    elif sub in {
+                        "猜鱼", "寻宝", "奇遇", "游历", "更多", "建设", "装修",
+                        "纪念册", "合影", "运动会", "性格", "委托", "周报",
+                    }:
+                        arg = remainder or None
+                    break
         async for res in self._dispatch(event, sub, arg):
             yield res
 
@@ -639,7 +804,10 @@ class DaFeiYuPlugin(Star):
                 if (
                     (not text and not mentioned)
                     or text.startswith(_CMD_HEADS)
-                    or event.get_button_interaction() is not None
+                    or (
+                        callable(getattr(event, "get_button_interaction", None))
+                        and event.get_button_interaction() is not None
+                    )
                 ):
                     return
                 if not any(name in text for name in _CHAT_REWARD_NAMES) and not mentioned:
@@ -695,7 +863,7 @@ class DaFeiYuPlugin(Star):
             if inter is None:
                 return
             aid = getattr(inter, "action_id", "") or ""
-            if not aid.startswith(_BTN_PREFIX):
+            if not aid.startswith((_BTN_PREFIX, _CALLBACK_DATA_PREFIX)):
                 return
             # zhutian 等插件也注册了全局按钮回调，先停住事件别让它插话
             try:
@@ -704,7 +872,13 @@ class DaFeiYuPlugin(Star):
                 pass
             data = getattr(inter, "data", None)
             act = arg = None
-            if isinstance(data, dict) and data.get("act"):
+            if aid.startswith((_CALLBACK_PREFIX, _CALLBACK_DATA_PREFIX)):
+                callback_data = data.get("callback_data") if isinstance(data, dict) else data
+                if isinstance(callback_data, str) and callback_data.startswith(_CALLBACK_DATA_PREFIX):
+                    callback_kind, separator, callback_arg = callback_data[len(_CALLBACK_DATA_PREFIX):].partition(":")
+                    if separator and callback_kind in {"游历", "奇遇"}:
+                        act, arg = callback_kind, callback_arg or None
+            elif isinstance(data, dict) and data.get("act"):
                 act = str(data["act"])
                 arg_raw = data.get("arg")
                 arg = str(arg_raw) if arg_raw is not None else None
@@ -713,7 +887,8 @@ class DaFeiYuPlugin(Star):
                 if parts and parts[0] == "养鱼":
                     parts = parts[1:]
                 if parts:
-                    act, arg = parts[0], (parts[1] if len(parts) > 1 else None)
+                    act = parts[0]
+                    arg = " ".join(parts[1:]) if len(parts) > 1 else None
             if not act:
                 return
             logger.info("[肥鱼养成记] 按钮点击 aid=%r act=%r arg=%r", aid, act, arg)

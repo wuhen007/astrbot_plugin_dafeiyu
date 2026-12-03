@@ -86,7 +86,7 @@ class SignConfig:
     base: int = 1
     streak3: int = 2
     streak7: int = 3
-    ticket_cap: int = 3
+    ticket_cap: int = 1
 
 
 @dataclass

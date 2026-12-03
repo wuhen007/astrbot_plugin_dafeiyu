@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import random
+import secrets
 import time
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -86,7 +87,10 @@ _DIARY_ACTION_LABELS = {
     "treasure": "寻宝",
     "build": "建设",
 }
-_DIARY_EVENT_MARKERS = ("遇见老朋友", "梁帝", "找到宝藏", "发现宝藏", "猜中了", "套圈成功")
+_DIARY_EVENT_MARKERS = (
+    "遇见老朋友", "梁帝", "找到宝藏", "发现宝藏", "猜中了", "套圈成功", "套中目标",
+    "精准命中", "泡泡应声而破", "战利品", "旅行纪念",
+)
 _MINIGAME_HANDLERS = {"play", "play_token", "guess", "treasure", "travel", "adventure", "sports"}
 _RESCUE_ALLOWED_HANDLERS = {"rescue", "panel", "help", "nickname"}
 
@@ -213,6 +217,8 @@ class Pond:
     ) -> ActionResult:
         handler_key = COMMANDS.get((command or "").strip())
         pending_rescue = self._active_rescue()
+        if pending_rescue:
+            pending_rescue.setdefault("token", secrets.token_hex(8))
         if pending_rescue and handler_key not in _RESCUE_ALLOWED_HANDLERS:
             participants = pending_rescue.get("got", {})
             progress = len(participants)
@@ -227,7 +233,9 @@ class Pond:
                 ok=False,
                 title="先解救大肥鱼",
                 lines=lines,
-                buttons=[Button("🛟 救援", "养鱼 救援")],
+                buttons=[
+                    Button("🛟 救援", f"养鱼 救援 @{pending_rescue['token']}")
+                ],
             )
         elif handler_key is None:
             result = self._do_help()
@@ -241,14 +249,18 @@ class Pond:
         else:
             result = getattr(self, f"_do_{handler_key}")(user_id, display_name, arg)
 
-        if self._active_rescue():
-            result.buttons = [Button("🛟 救援", "养鱼 救援")]
+        active_rescue = self._active_rescue()
+        if active_rescue:
+            result.buttons = [
+                Button("🛟 救援", f"养鱼 救援 @{active_rescue['token']}")
+            ]
         elif self.state.pending_rescue is not None:
             result.buttons = [
                 button for button in result.buttons if button.command != "养鱼 救援"
             ]
         if result.ok and self._diary_action_completed(handler_key, arg, result, user_id):
             self._record_daily_diary(handler_key, result)
+            self._append_next_step_prompt(handler_key, arg, user_id, result)
             if not self._has_incomplete_interaction() and not any(
                 button.command == "养鱼 日记" for button in result.buttons
             ):
@@ -259,11 +271,7 @@ class Pond:
 
     def _active_rescue(self) -> Optional[Dict]:
         rescue = self.state.pending_rescue
-        if (
-            rescue
-            and self.state.status == "alive"
-            and self.clock() < rescue.get("expires", 0)
-        ):
+        if rescue and self.state.status == "alive" and self.clock() < rescue.get("expires", 0):
             return rescue
         return None
 
@@ -273,7 +281,7 @@ class Pond:
         if handler_key not in _DIARY_ACTION_LABELS:
             return False
         if handler_key == "rescue":
-            return self.state.pending_rescue is None
+            return result.title == "救援成功"
         if handler_key == "play_token":
             return False
         if handler_key == "play":
@@ -296,13 +304,15 @@ class Pond:
 
     def _has_incomplete_interaction(self) -> bool:
         state = self.state
+        now = self.clock()
         return bool(
-            state.pending_play
-            or state.pending_guess
-            or state.pending_treasure
+            (state.pending_play and now - state.pending_play.get("opened_at", 0)
+             <= self.cfg.play.pending_timeout_min * 60)
+            or any(game.get("expires", 0) > now for game in state.pending_guess.values())
+            or (state.pending_treasure and state.pending_treasure.get("expires", 0) > now)
             or self._active_rescue()
-            or state.pending_adventure
-            or state.pending_travel
+            or (state.pending_adventure and state.pending_adventure.get("expires", 0) > now)
+            or (state.pending_travel and state.pending_travel.get("expires", 0) > now)
         )
 
     def _ensure_daily_diary(self) -> Dict:
@@ -340,6 +350,9 @@ class Pond:
                     highlights.append(highlight)
 
     def _do_diary(self, uid: str, name: str, arg: Optional[str]) -> ActionResult:
+        self._touch()
+        if self.state.status == "ended":
+            return self._settlement_result()
         if self._has_incomplete_interaction():
             return ActionResult(
                 ok=False,
@@ -420,13 +433,24 @@ class Pond:
         st = self.state
         fish = st.fish
         now = self.clock()
+        last_tick = fish.last_tick
+        previous_satiety = fish.satiety
+        previous_mood = fish.mood
+        satiety_decay = 0.0
+        mood_decay = 0.0
+        rescue = st.pending_rescue
+        rescue_active = bool(
+            rescue and st.status == "alive" and now < rescue.get("expires", 0)
+        )
         offline: Dict[str, float] = {}
         if st.status == "alive":
-            dt_h = max(0.0, (now - fish.last_tick) / 3600.0)
+            dt_h = max(0.0, (now - last_tick) / 3600.0)
             if dt_h > 0:
                 mult = growth.decay_multiplier(
                     growth.level_from_exp(fish.exp), self.pond_level(), self.cfg
                 )
+                satiety_decay = self.cfg.decay_satiety * mult
+                mood_decay = self.cfg.decay_mood * mult
                 b = fish.satiety
                 fish.satiety = actions.clamp(fish.satiety - self.cfg.decay_satiety * dt_h * mult)
                 _note(offline, "饱腹", fish.satiety - b)
@@ -439,16 +463,23 @@ class Pond:
                 b = fish.energy
                 fish.energy = actions.clamp(fish.energy + self.cfg.regen_energy * dt_h)
                 _note(offline, "活力", fish.energy - b)
-        fish.last_tick = now
         if st.status == "alive":
             if fish.satiety <= 0:
                 if fish.hunger_zero_since is None:
-                    fish.hunger_zero_since = now
+                    fish.hunger_zero_since = (
+                        last_tick + previous_satiety / satiety_decay * 3600
+                        if previous_satiety > 0 and satiety_decay > 0
+                        else last_tick
+                    )
             else:
                 fish.hunger_zero_since = None
             if fish.mood <= 0:
                 if fish.mood_zero_since is None:
-                    fish.mood_zero_since = now
+                    fish.mood_zero_since = (
+                        last_tick + previous_mood / mood_decay * 3600
+                        if previous_mood > 0 and mood_decay > 0
+                        else last_tick
+                    )
             else:
                 fish.mood_zero_since = None
             if (
@@ -461,29 +492,56 @@ class Pond:
                 and now - fish.mood_zero_since >= self.cfg.mood_zero_grace_hours * 3600
             ):
                 self._end("runaway", now, force_grade="C")
-        if (
-            st.pending_play
-            and now - st.pending_play.get("opened_at", 0) > self.cfg.play.pending_timeout_min * 60
-        ):
-            st.pending_play = None
         # 求援事件过期：无人救援，鱼心情受挫
-        pr = st.pending_rescue
-        if pr and now > pr.get("expires", 0):
+        if rescue and not rescue_active:
+            rescue_end = rescue.get("expires", now)
+            self._resume_pending_interactions(rescue, rescue_end)
             st.pending_rescue = None
             if st.status == "alive":
                 b = fish.mood
                 fish.mood = actions.clamp(fish.mood - self.cfg.rescue.expire_mood_loss)
                 _note(offline, "心情", fish.mood - b)
-        for uid, game in list(st.pending_guess.items()):
-            if now >= game["expires"]:
-                del st.pending_guess[uid]
-        if st.pending_treasure and now >= st.pending_treasure["expires"]:
-            st.pending_treasure = None
-        if st.pending_adventure and now >= st.pending_adventure["expires"]:
-            st.pending_adventure = None
-        if st.pending_travel and now >= st.pending_travel["expires"]:
-            st.pending_travel = None
+        if not rescue_active:
+            if (
+                st.pending_play
+                and now >= st.pending_play.get(
+                    "expires",
+                    st.pending_play.get("opened_at", 0) + self.cfg.play.pending_timeout_min * 60,
+                )
+            ):
+                st.pending_play = None
+            for uid, game in list(st.pending_guess.items()):
+                if now >= game["expires"]:
+                    del st.pending_guess[uid]
+            if st.pending_treasure and now >= st.pending_treasure["expires"]:
+                st.pending_treasure = None
+            if st.pending_adventure and now >= st.pending_adventure["expires"]:
+                st.pending_adventure = None
+            if st.pending_travel and now >= st.pending_travel["expires"]:
+                st.pending_travel = None
+        fish.last_tick = now
         return offline
+
+    def _resume_pending_interactions(self, rescue: Dict, rescue_end: float) -> None:
+        started_at = rescue.get(
+            "started_at", rescue.get("expires", rescue_end) - self.cfg.rescue.expire_min * 60
+        )
+        paused = max(0.0, rescue_end - started_at)
+        if self.state.pending_play:
+            game = self.state.pending_play
+            opened_at = game.get("opened_at", started_at)
+            game["opened_at"] = opened_at + paused
+            game["expires"] = game.get(
+                "expires", opened_at + self.cfg.play.pending_timeout_min * 60
+            ) + paused
+        for game in (
+            *self.state.pending_guess.values(),
+            self.state.pending_treasure,
+            self.state.pending_adventure,
+            self.state.pending_travel,
+        ):
+            if game:
+                game["expires"] = game.get("expires", rescue_end) + paused
 
     # -------------------------------------------------- 小工具
     def _user(self, uid: str, name: str) -> UserInfo:
@@ -530,9 +588,6 @@ class Pond:
         )
 
     def _daily_cooldown_labels(self, uid: str) -> List[str]:
-        user = self.state.users.get(uid)
-        if user is None:
-            return []
         cooldowns = (
             ("投喂", "feed", self.cfg.feed.cooldown_min),
             ("加餐", "snack", self.cfg.snack.cooldown_min),
@@ -543,7 +598,8 @@ class Pond:
         return [
             label
             for label, key, minutes in cooldowns
-            if self._cooldown_left(key, minutes, user) > 0
+            if uid in self.state.users
+            and self._cooldown_left(key, minutes, self.state.users[uid]) > 0
         ]
 
     def _daily_buttons(
@@ -552,61 +608,22 @@ class Pond:
         exclude: Optional[str] = None,
         include_minigames: bool = True,
     ) -> List[Button]:
-        fish = self.state.fish
-        user = self.state.users.get(uid) if uid else None
-        users = [user] if user else list(self.state.users.values())
-        if not users:
-            users = [None]
-
-        def has_resource(resource: str, amount: int) -> bool:
-            return any(candidate is None or getattr(candidate, resource) >= amount for candidate in users)
-
-        def cooldown_ready(key: str, minutes: int) -> bool:
-            return any(
-                self._cooldown_left(key, minutes, candidate) <= 0 for candidate in users
-            )
-
-        buttons = []
-        if (
-            fish.satiety < 85
-            and has_resource("rice", self.cfg.feed.rice_cost)
-            and cooldown_ready("feed", self.cfg.feed.cooldown_min)
-        ):
-            buttons.append(Button("🍚 投喂", "养鱼 投喂"))
-        if (
-            fish.satiety <= 70
-            and has_resource("rice", self.cfg.snack.cost)
-            and cooldown_ready("snack", self.cfg.snack.cooldown_min)
-        ):
-            buttons.append(Button("🍙 加餐", "养鱼 加餐"))
-        if fish.mood < 85 and cooldown_ready("pet", self.cfg.pet.cooldown_min):
-            buttons.append(Button("🫧 逗鱼", "养鱼 逗鱼"))
-        if fish.clean < 85 and cooldown_ready("clean", self.cfg.clean.cooldown_min):
-            buttons.append(Button("💧 净水", "养鱼 净水"))
-
-        today = time.strftime("%Y-%m-%d", time.localtime(self.clock()))
-        if any(candidate is None or candidate.last_sign_day != today for candidate in users):
-            buttons.append(Button("📅 签到", "养鱼 签到"))
-        if cooldown_ready("fishing", self.cfg.fishing.cooldown_min):
-            buttons.append(Button("🎣 钓鱼", "养鱼 钓鱼"))
-        if has_resource("rice", self.cfg.wish.cost):
-            buttons.append(Button("✨ 许愿", "养鱼 许愿"))
+        buttons = [
+            Button("🍚 投喂", "养鱼 投喂"),
+            Button("🍙 加餐", "养鱼 加餐"),
+            Button("🫧 逗鱼", "养鱼 逗鱼"),
+            Button("💧 净水", "养鱼 净水"),
+            Button("📅 签到", "养鱼 签到"),
+            Button("🎣 钓鱼", "养鱼 钓鱼"),
+            Button("✨ 许愿", "养鱼 许愿"),
+        ]
 
         if include_minigames and self.state.minigames_unlocked:
-            play_ready = (
-                fish.energy >= self.cfg.play.vitality_cost
-                and not self.state.pending_play
-                and any(
-                    self._cooldown_left("play", self.cfg.play.cooldown_min, candidate) <= 0
-                    for candidate in users
-                )
-            )
-            if play_ready:
-                buttons.append(Button("🎯 玩耍", "养鱼 玩耍"))
-                if has_resource("tokens", 1):
-                    buttons.append(Button("🎮 Token陪玩", "养鱼 Token陪玩"))
-            if any(candidate is not None and candidate.travel_tickets > 0 for candidate in users):
-                buttons.append(Button("🧭 游历", "养鱼 游历"))
+            buttons.extend([
+                Button("🎯 玩耍", "养鱼 玩耍"),
+                Button("🎮 Token陪玩", "养鱼 Token陪玩"),
+                Button("🧭 游历", "养鱼 游历"),
+            ])
 
         if exclude:
             buttons = [button for button in buttons if button.command != f"养鱼 {exclude}"]
@@ -629,62 +646,168 @@ class Pond:
 
     def _game_result_buttons(self) -> List[Button]:
         return [
+            *self._daily_buttons(),
             Button("🎮 小游戏", "养鱼 小游戏"),
-            Button("🍚 日常互动", "养鱼 更多 日常"),
             Button("📚 更多", "养鱼 更多"),
         ]
 
     def _result_buttons(self, completed: str, uid: Optional[str] = None) -> List[Button]:
-        """Show the usual menu after an action, omitting the action just completed."""
-        if completed in {"play", "guess", "treasure_finish", "adventure"}:
-            return self._game_result_buttons()
-        command = {
-            "feed": "投喂",
-            "snack": "加餐",
-            "pet": "逗鱼",
-            "clean": "净水",
-            "play": "玩耍",
-            "weigh": "称重",
-            "fishing": "钓鱼",
-            "wish": "许愿",
-            "sign": "签到",
-            "travel": "游历",
+        """Keep shared actions visible after one member uses an interaction."""
+        return self._main_buttons()
+
+    def _post_interaction_prompt(self, completed: str, uid: str) -> Optional[str]:
+        buttons = self._main_buttons()
+        commands = {button.command for button in buttons}
+        done = {
+            "feed": "刚才陪我吃了饭",
+            "snack": "刚才给我加了餐",
+            "pet": "刚才逗得我直摇尾巴",
+            "clean": "刚才帮我把水换清了",
+            "play": "刚才陪我玩了套圈",
+            "play_token": "刚才用 Token 陪我玩了套圈",
+            "guess": "刚才一起猜了我的小心思",
+            "treasure": "刚才和鱼友们一起找了宝箱",
+            "travel": "刚才带我出去逛了一圈",
+            "adventure": "刚才陪我经历了一场奇遇",
+            "sports": "刚才陪我在运动会上热闹了一场",
+            "sign": "刚才来给我签到了",
+            "fishing": "刚才陪我钓了钓鱼",
+            "wish": "刚才和我一起许了个愿",
+            "rescue": "刚才帮我从麻烦里脱身",
+            "build": "刚才帮鱼塘添了新东西",
         }.get(completed)
-        return self._main_buttons(uid, exclude=command)
+        completed_command = {
+            "feed": "养鱼 投喂",
+            "snack": "养鱼 加餐",
+            "pet": "养鱼 逗鱼",
+            "clean": "养鱼 净水",
+            "sign": "养鱼 签到",
+            "fishing": "养鱼 钓鱼",
+            "wish": "养鱼 许愿",
+        }.get(completed)
+        group_users = list(self.state.users.values())
+        cooldowns = self._cooldown_minutes()
+        available = [
+            label
+            for command, label, key, rice_cost in (
+                ("养鱼 投喂", "再陪我吃一口", "feed", self.cfg.feed.rice_cost),
+                ("养鱼 加餐", "给我加点餐", "snack", self.cfg.snack.cost),
+                ("养鱼 逗鱼", "再逗我玩一会儿", "pet", 0),
+                ("养鱼 净水", "帮我收拾下鱼塘", "clean", 0),
+            )
+            if command in commands and command != completed_command
+            and any(
+                user.rice >= rice_cost and self._cooldown_left(key, cooldowns[key], user) <= 0
+                for user in group_users
+            )
+        ]
+        today = time.strftime("%Y-%m-%d", time.localtime(self.clock()))
+        if completed_command != "养鱼 签到" and (
+            not group_users or any(user.last_sign_day != today for user in group_users)
+        ):
+            available.insert(0, "和还没签到的鱼友签个到，攒下游历机会")
+        if completed_command != "养鱼 钓鱼" and (
+            not group_users
+            or any(
+                self._cooldown_left("fishing", self.cfg.fishing.cooldown_min, user) <= 0
+                for user in group_users
+            )
+        ):
+            available.append("陪我去钓钓鱼，看看今天能捞到什么")
+        if completed_command != "养鱼 许愿" and any(
+            user.rice >= self.cfg.wish.cost for user in group_users
+        ):
+            available.append("用白饭陪我许个愿")
+        if "养鱼 小游戏" in commands:
+            if not self.state.minigames_unlocked:
+                available.append("点小游戏先打开入口，再挑一种玩法试试看")
+            else:
+                available.append("点小游戏看看猜鱼、寻宝或奇遇还能怎么玩")
+        if completed == "travel" and self.state.pending_travel is None and any(
+            user.travel_tickets > 0 for user in group_users
+        ):
+            available.insert(0, "再带我出门游历")
+        if completed == "adventure":
+            user = self.state.users.get(uid)
+            if user and user.last_adventure_day != time.strftime(
+                "%Y-%m-%d", time.localtime(self.clock())
+            ):
+                available.insert(0, "带我去看看今天会遇到什么奇遇")
+            elif user and self.state.pending_adventure is None:
+                available.insert(0, "虽然今天的奇遇讲完啦，我们还可以去钓鱼、玩耍或照料鱼塘")
+        if not done or not available:
+            return None
+        return f"{done}。我还可以{'、'.join(available[:3])}，点上面的按钮继续陪我玩吧～"
+
+    def _append_next_step_prompt(
+        self, handler_key: Optional[str], arg: Optional[str], uid: str, result
+    ) -> None:
+        if handler_key == "play":
+            completed = bool(arg) and self.state.pending_play is None
+        elif handler_key == "guess":
+            completed = bool(arg) and uid not in self.state.pending_guess
+        elif handler_key == "treasure":
+            completed = bool(arg) and self.state.pending_treasure is None
+        elif handler_key == "travel":
+            completed = self.state.pending_travel is None and (
+                bool(arg) or result.title == "隐藏游历：梁帝"
+            )
+        elif handler_key == "adventure":
+            completed = bool(arg) and self.state.pending_adventure is None
+        elif handler_key == "sports":
+            completed = bool(arg) and not result.title.endswith("选择训练策略")
+        elif handler_key == "build":
+            completed = bool(arg)
+        elif handler_key == "sign":
+            completed = result.title == "每日打卡"
+        elif handler_key == "rescue":
+            completed = result.title == "救援成功"
+        else:
+            completed = handler_key in _DIARY_ACTION_LABELS and handler_key not in {
+                "play_token", "guess", "treasure", "travel", "adventure", "sports", "build"
+            }
+        if completed and not self._active_rescue():
+            prompt = self._post_interaction_prompt(handler_key, uid)
+            if prompt:
+                result.lines.append(prompt)
 
     def _do_more(self, uid: str, name: str, arg: Optional[str]) -> ActionResult:
+        self._touch()
+        if self.state.status == "ended":
+            return self._ended_more()
         if (arg or "").strip() == "日常":
-            buttons = self._daily_buttons(uid, include_minigames=False)
+            buttons = self._daily_buttons()
             cooling = self._daily_cooldown_labels(uid)
             if cooling:
                 lines = [
-                    f"刚才我们一起{'、'.join(cooling)}，这些互动还在休息呢～",
-                    "不过我还想和你玩，点下面能用的按钮，换个方式陪我吧！",
+                    f"你刚才陪我玩过「{'、'.join(cooling)}」，先歇一小会儿～",
+                    "照料、小游戏和游历入口都在按钮上，其他鱼友也能继续陪我玩！",
                 ]
             else:
-                commands = {button.command for button in buttons}
                 needs = []
-                if commands.intersection({"养鱼 投喂", "养鱼 加餐"}):
+                if self.state.fish.satiety < 85:
                     needs.append("肚子有点空")
-                if "养鱼 逗鱼" in commands:
+                if self.state.fish.mood < 85:
                     needs.append("有点无聊")
-                if "养鱼 净水" in commands:
+                if self.state.fish.clean < 85:
                     needs.append("想把水弄干净")
 
                 if needs:
-                    lines = [f"我现在{'、'.join(needs)}，来陪我做点什么吧～"]
+                    lines = [f"我现在{'、'.join(needs)}，来陪我做点什么吧～按钮还在，大家都可以来试试！"]
                 else:
-                    available = [
-                        label
-                        for command, label in (
-                            ("养鱼 签到", "签个到"),
-                            ("养鱼 钓鱼", "钓钓鱼"),
-                            ("养鱼 许愿", "许个愿"),
-                        )
-                        if command in commands
-                    ]
+                    today = time.strftime("%Y-%m-%d", time.localtime(self.clock()))
+                    group_users = list(self.state.users.values())
+                    available = []
+                    if not group_users or any(user.last_sign_day != today for user in group_users):
+                        available.append("还没签到的鱼友可以来签个到")
+                    if self._cooldown_left("fishing", self.cfg.fishing.cooldown_min) <= 0:
+                        available.append("陪我钓钓鱼")
+                    if any(user.rice >= self.cfg.wish.cost for user in group_users):
+                        available.append("和我许个愿")
+                    if self.state.minigames_unlocked:
+                        available.append("去小游戏看看新玩法")
                     if available:
-                        lines = [f"我今天状态不错，来{'、'.join(available)}吧～"]
+                        lines = [f"我今天状态不错，{ '、'.join(available) }，还想继续和大家玩～"]
                     else:
                         lines = [
                             "我今天状态不错，暂时没有急着照料的地方，去小游戏看看还能怎么玩吧～"
@@ -709,10 +832,6 @@ class Pond:
             and diary.get("counts")
         ):
             buttons.append(Button("📔 大肥鱼日记", "养鱼 日记"))
-        if self.state.minigames_unlocked and any(
-            user.travel_tickets > 0 for user in self.state.users.values()
-        ):
-            buttons.append(Button("🧭 游历", "养鱼 游历"))
         buttons.extend([
             Button("🍚 日常互动", "养鱼 更多 日常"),
             Button("🎮 小游戏", "养鱼 小游戏"),
@@ -731,6 +850,18 @@ class Pond:
             Button("再养一条", "养鱼 再养一条"),
             Button("更多", "养鱼 更多"),
         ]
+
+    def _ended_more(self) -> ActionResult:
+        return ActionResult(
+            title="鱼塘往事",
+            lines=["这一轮已经收进鱼塘记录，想回看大家的陪伴，或开始新的故事？"],
+            buttons=[
+                Button("🏆 排行", "养鱼 排行"),
+                Button("📖 档案", "养鱼 档案"),
+                Button("📚 纪念册", "养鱼 纪念册"),
+                Button("🐟 再养一条", "养鱼 再养一条"),
+            ],
+        )
 
     def _ended_gate(self) -> Optional[ActionResult]:
         if self.state.status == "ended":
@@ -821,6 +952,8 @@ class Pond:
             "text": text,
             "need": need,
             "got": {},
+            "started_at": now,
+            "token": secrets.token_hex(8),
             "expires": now + rc.expire_min * 60,
         }
         lines.append(
@@ -852,11 +985,15 @@ class Pond:
             "pet": "pet",
             "play": "play",
         }.get(key)
-        if category and any(deltas.get(k, 0) > 0 for k in ("饱腹", "心情", "洁净", "体重")):
+        did_care = bool(
+            category and any(deltas.get(k, 0) > 0 for k in ("饱腹", "心情", "洁净", "体重"))
+        )
+        if did_care:
             stats["care"] = stats.get("care", 0) + 1
             stats[category] = stats.get(category, 0) + 1
+        if did_care:
+            user.last_care_at = now
         self._progress_weekly(uid, key, deltas, lines)
-        user.last_care_at = now
         self._progress_heartwish(user, key, deltas, lines)
         if self._cooldown_minutes().get(key, 0):
             user.cooldowns[key] = now
@@ -931,7 +1068,7 @@ class Pond:
         me = self.state.users.get(uid)
         if me:
             r.lines.append(f"你的道具：白饭 {me.rice} · Token {me.tokens} · 绝版海苔 {me.snacks}")
-            r.lines.append(f"游历机会：{me.travel_tickets}/{self.cfg.sign.ticket_cap}")
+            r.lines.append(f"游历机会：{me.travel_tickets} 次（签到存满 {self.cfg.sign.ticket_cap} 次后不再新增，旧机会保留）")
         pr = st.pending_rescue
         if pr and st.status == "alive":
             r.lines.append(
@@ -980,11 +1117,7 @@ class Pond:
                 title="白饭不够了",
                 lines=[f"投喂需要白饭 ×{f.rice_cost}，签到后去「游历」或「钓鱼」都能获得。"],
             )
-            r.buttons = [
-                Button("游历", "养鱼 游历"),
-                Button("钓鱼", "养鱼 钓鱼"),
-                *self._main_buttons(),
-            ]
+            r.buttons = self._main_buttons()
             return r
         user.rice -= f.rice_cost
         deltas: Dict[str, float] = {}
@@ -1089,7 +1222,11 @@ class Pond:
         if self.state.pending_play:
             pending = self.state.pending_play
             if pending.get("opened_by") == uid:
-                buttons = [Button(f"泡泡{i}", f"养鱼 玩耍 {i}") for i in ("①", "②", "③")]
+                token = pending.setdefault("token", secrets.token_hex(4))
+                buttons = [
+                    Button(f"泡泡{i}", f"养鱼 玩耍 {i}@{token}")
+                    for i in ("①", "②", "③")
+                ]
                 buttons.append(Button("更多", "养鱼 更多"))
             else:
                 buttons = self._main_buttons()
@@ -1112,14 +1249,17 @@ class Pond:
             r.buttons = self._main_buttons()
             return r
         fish.energy = actions.clamp(fish.energy - p.vitality_cost)  # 开局先耗体力
+        opened_at = self.clock()
         self.state.pending_play = {
             "hidden": self.rng.randrange(3),
             "opened_by": uid,
             "opened_by_name": user.display_name,
-            "opened_at": self.clock(),
+            "opened_at": opened_at,
+            "expires": opened_at + p.pending_timeout_min * 60,
+            "token": secrets.token_hex(8),
             "boosted": False,
         }
-        user.cooldowns["play"] = self.clock()
+        user.cooldowns["play"] = opened_at
         r = ActionResult(
             event="game_open",
             title="套圈小游戏",
@@ -1127,9 +1267,9 @@ class Pond:
         )
         r.deltas = {"活力": -p.vitality_cost}
         r.buttons = [
-            Button("泡泡①", "养鱼 玩耍 1"),
-            Button("泡泡②", "养鱼 玩耍 2"),
-            Button("泡泡③", "养鱼 玩耍 3"),
+            Button("泡泡①", f"养鱼 玩耍 1@{self.state.pending_play['token']}"),
+            Button("泡泡②", f"养鱼 玩耍 2@{self.state.pending_play['token']}"),
+            Button("泡泡③", f"养鱼 玩耍 3@{self.state.pending_play['token']}"),
             Button("更多", "养鱼 更多"),
         ]
         r.data = {"game": "shells", "opened_by": user.display_name}
@@ -1168,12 +1308,20 @@ class Pond:
     def _play_pick(self, user: UserInfo, arg: str) -> ActionResult:
         p = self.cfg.play
         pending = self.state.pending_play
+        pick, _, token = arg.partition("@")
         if not pending:
             r = ActionResult(
                 ok=False, title="没有开局", lines=["现在没有进行中的套圈。先发「玩耍」开局。"]
             )
             r.buttons = self._main_buttons()
             return r
+        if token and token != pending.get("token"):
+            return ActionResult(
+                ok=False,
+                title="这局套圈已结束",
+                lines=["这是旧按钮啦，发「玩耍」查看当前正在进行的套圈。"],
+                buttons=self._main_buttons(),
+            )
         uid = next(k for k, candidate in self.state.users.items() if candidate is user)
         if pending.get("opened_by") and pending["opened_by"] != uid:
             return ActionResult(
@@ -1182,10 +1330,10 @@ class Pond:
                 lines=["请让开局的鱼友选择泡泡，避免替别人结算。"],
                 buttons=self._main_buttons(),
             )
-        if arg in ("1", "2", "3"):
-            n = int(arg)
-        elif arg in ("①", "②", "③"):
-            n = "①②③".index(arg) + 1
+        if pick in ("1", "2", "3"):
+            n = int(pick)
+        elif pick in ("①", "②", "③"):
+            n = "①②③".index(pick) + 1
         else:
             r = ActionResult(ok=False, title="没听懂", lines=["要猜泡泡编号：1 / 2 / 3。"])
             r.buttons = self._main_buttons()
@@ -1230,7 +1378,12 @@ class Pond:
                 fish.mood = actions.clamp(fish.mood + mood_gain)
                 deltas["体重"] = fish.weight - before_weight
                 deltas["心情"] = fish.mood - bm
-                lines.append(token_scene["win"] if token_scene else actions.choice(self.rng, actions.PLAY_WIN))
+                lines.append(
+                    token_scene["win"]
+                    if token_scene
+                    else actions.choice(self.rng, actions.PLAY_WIN)
+                )
+                lines.append("套中目标啦！")
                 if pending.get("boosted"):
                     lines.append("Token 的陪玩加成生效，这一圈玩得格外尽兴！")
         else:
@@ -1351,7 +1504,7 @@ class Pond:
         if token_reward:
             r.deltas["Token"] = float(token_reward)
             r.lines.append("连续签到奖励：Token +1")
-        r.lines.append(f"游历机会：{user.travel_tickets}/{self.cfg.sign.ticket_cap}")
+        r.lines.append(f"游历机会：{user.travel_tickets} 次（签到存满 {self.cfg.sign.ticket_cap} 次后不再新增，旧机会保留）")
         r.buttons = self._result_buttons("sign", uid)
         return r
 
@@ -1385,7 +1538,7 @@ class Pond:
             user.tokens += 1
             deltas["白饭"] = 3.0
             deltas["Token"] = 1.0
-            lines.append(f"宝箱打开了：白饭 ×{fcfg.chest_snacks}、Token ×1！")
+            lines.append("宝箱打开了：白饭 ×3、Token ×1！")
         return self._commit(user, "fishing", deltas, lines, fcfg.exp, title="钓鱼", intimacy_gain=0)
 
     def _do_rescue(self, uid: str, name: str, arg: Optional[str]) -> ActionResult:
@@ -1394,6 +1547,15 @@ class Pond:
         if self.state.status == "ended":
             return self._settlement_result()
         pr = self.state.pending_rescue
+        token = pr.get("token") if pr else None
+        _, _, expected_token = (arg or "").partition("@")
+        if pr and expected_token and expected_token != token:
+            return ActionResult(
+                ok=False,
+                title="这场救援已结束",
+                lines=["这是上一场救援的按钮，当前救援进度没有改变。"],
+                buttons=self._main_buttons(uid),
+            )
         if not pr:
             r = ActionResult(
                 ok=False,
@@ -1424,6 +1586,7 @@ class Pond:
             lv_before = growth.level_from_exp(fish.exp)
             fish.exp += 8
             lv_after = growth.level_from_exp(fish.exp)
+            self._resume_pending_interactions(pr, self.clock())
             self.state.pending_rescue = None
             rescue_flavor = {
                 "水草": "缠住它的水草终于松开了，它绕着大家游了一圈，开心地甩甩尾巴。",
@@ -1657,6 +1820,9 @@ class Pond:
                 Button("更多", "养鱼 更多"),
             ]
         )
+        if pick:
+            buttons.extend(self._daily_buttons(include_minigames=False))
+            buttons.append(Button("🎮 小游戏", "养鱼 小游戏"))
         return ActionResult(title="鱼塘运动会", lines=lines, buttons=buttons)
 
     def _ensure_weekly(self, uid: str) -> Dict:
@@ -1802,7 +1968,7 @@ class Pond:
         lines = [
             f"猜鱼心思｜猜1～10，{g.attempts}次机会，冷却{g.cooldown_min}分钟。",
             f"合力寻宝｜三人接力探路、搬石、开箱，{t.expire_min}分钟内完成。",
-            "大肥鱼游历｜签到获得机会，完成3～5段路线带回白饭和Token。",
+            "大肥鱼游历｜每天签到得1次机会，走完路线后带回最多白饭×1和Token×1。",
             "Token陪玩｜消耗1枚Token，猜中后获得额外成长。",
             "鱼塘奇遇｜每天每人一次，选择路线，带回故事与纪念物。",
             "今日心愿｜正常照料就能共同完成，每天一个小目标。",
@@ -1918,10 +2084,11 @@ class Pond:
         scene, left, right = travel.SCENES[game["step"] % len(travel.SCENES)]
         step = game["step"] + 1
         text = lines or [f"第 {step}/{game['steps']} 段：来到{scene}，选一条路继续。"]
-        text.append("大肥鱼已经探出脑袋张望啦，选一条路继续走，说不定会有新发现。")
+        text.append("我已经探出脑袋张望啦，点一条路陪我继续逛逛吧～")
+        token = game.setdefault("button_token", game.get("token") or secrets.token_hex(4))
         buttons = [
-            Button(left, "养鱼 游历 1"),
-            Button(right, "养鱼 游历 2"),
+            Button(left, f"养鱼 游历 1@{token}"),
+            Button(right, f"养鱼 游历 2@{token}"),
         ]
         return ActionResult(
             event="game_open",
@@ -1948,8 +2115,8 @@ class Pond:
                 return ActionResult(
                     ok=False,
                     title="还没有游历机会",
-                    lines=["签到可获得游历机会，完成旅程后才能带回道具。"],
-                    buttons=[Button("签到", "养鱼 签到"), *self._main_buttons()],
+                    lines=["签到可获得今天的一次游历机会，走完整趟旅程后再领取带回来的道具。"],
+                    buttons=self._main_buttons(),
                 )
             user.travel_tickets -= 1
             game = {
@@ -1959,22 +2126,26 @@ class Pond:
                 "step": 0,
                 "earned_rice": 0,
                 "earned_tokens": 0,
-                "token": str(int(self.clock() * 1000)),
+                "rewards_staged": True,
+                "keepsakes": [],
+                "friend_encountered": False,
+                "button_token": secrets.token_hex(4),
                 "expires": self.clock() + 1800,
             }
             self.state.pending_travel = game
             if not user.liangdi_seen and self.rng.random() < 0.0005:
                 user.liangdi_seen = True
-                user.rice += 99
-                user.tokens += 99
                 self.state.pending_travel = None
+                rice_gain, token_gain = 99, 99
+                user.rice += rice_gain
+                user.tokens += token_gain
                 return ActionResult(
                     title="隐藏游历：梁帝",
                     lines=[
-                        "梁帝突然现身，挥手赏下满满一袋道具！",
+                        "梁帝突然现身，挥手赏下满满一袋道具！我替你把这趟旅程直接结算啦。",
                         "白饭 +99 · Token +99（此隐藏事件每位鱼友仅能遇见一次）",
                     ],
-                    deltas={"白饭": 99, "Token": 99},
+                    deltas={"白饭": rice_gain, "Token": token_gain},
                     buttons=self._main_buttons(),
                 )
             return self._travel_card(
@@ -1988,12 +2159,13 @@ class Pond:
                 lines=[f"由 {game['name']} 带队，等他完成这趟游历。"],
                 buttons=self._main_buttons(),
             )
-        pick, _, token = (arg or "").partition("@")
-        if token and token != game["token"]:
+        pick, _, trip_token = (arg or "").strip().partition("@")
+        current_token = game.get("button_token", game.get("token"))
+        if trip_token and trip_token != current_token:
             return ActionResult(
                 ok=False,
                 title="这趟旅程已更新",
-                lines=["发「游历」查看当前进度。"],
+                lines=["这是上一段旅程的按钮，发「游历」查看当前路线。"],
                 buttons=self._main_buttons(),
             )
         if not pick:
@@ -2005,46 +2177,85 @@ class Pond:
 
         rice_gain = 1 if pick == "1" else 0
         token_gain = 1 if pick == "2" else 0
-        user.rice += rice_gain
-        user.tokens += token_gain
+        if game.get("rewards_staged"):
+            rice_gain = min(rice_gain, max(0, 1 - game["earned_rice"]))
+            token_gain = min(token_gain, max(0, 1 - game["earned_tokens"]))
+        if not game.get("rewards_staged"):
+            user.rice += rice_gain
+            user.tokens += token_gain
         game["earned_rice"] += rice_gain
         game["earned_tokens"] += token_gain
         scene, left, right = travel.SCENES[game["step"] % len(travel.SCENES)]
         route = left if pick == "1" else right
         lines = [
             f"{scene}·{route}：{travel.ROUTE_STORIES[route]}",
-            "这段路顺利走完，大肥鱼把沿途收获小心地装进了行囊。",
+            "这段路顺利走完，我把沿途发现的小东西放进行囊里啦。",
         ]
-        if self.rng.random() < 0.20:
+        met_friend = game.get("friend_encountered") or bool(game.get("keepsakes"))
+        # 旧旅程未保存遇友记录；走过的部分无法重建，继续时不再抽朋友。
+        untracked_history = not game.get("rewards_staged") and game.get("step", 0) > 0
+        if met_friend:
+            lines.append("刚刚遇见的朋友已经在前面和我们道别啦，我们继续往家游～")
+        elif not untracked_history and self.rng.random() < 0.20:
             friend = actions.choice(self.rng, list(travel.FRIENDS))
             flavor, rice, tokens = travel.FRIENDS[friend]
-            user.rice += rice
-            user.tokens += tokens
+            game["friend_encountered"] = True
+            if game.get("rewards_staged"):
+                possible_rice, possible_tokens = rice, tokens
+                rice = min(rice, max(0, 1 - game["earned_rice"]))
+                tokens = min(tokens, max(0, 1 - game["earned_tokens"]))
+                if (rice, tokens) != (possible_rice, possible_tokens):
+                    flavor = "它把还能带回的礼物交给我，这份心意我会一起放进行囊。"
             game["earned_rice"] += rice
             game["earned_tokens"] += tokens
+            if not game.get("rewards_staged"):
+                user.rice += rice
+                user.tokens += tokens
+                rice_gain += rice
+                token_gain += tokens
             lines.append(f"遇见老朋友 {friend}！{travel.FRIEND_DIALOGUE[friend]}")
             lines.append(flavor)
             keepsake = f"{friend}的旅行纪念"
-            user.keepsakes[keepsake] = user.keepsakes.get(keepsake, 0) + 1
-            lines.append(f"收藏纪念物「{keepsake}」+1")
-            if rice:
-                lines.append(f"白饭 +{rice}")
-            if tokens:
-                lines.append(f"Token +{tokens}")
-
+            game.setdefault("keepsakes", []).append(keepsake)
+            if not game.get("rewards_staged"):
+                user.keepsakes[keepsake] = user.keepsakes.get(keepsake, 0) + 1
+                lines.append(f"「{keepsake}」和这段路的奖励已经放进你的收藏和背包啦。")
+            else:
+                lines.append(f"我把「{keepsake}」和小礼物收进行囊，回塘后再一起交给你～")
+        else:
+            lines.append("这段路静悄悄的，我还留着一点力气，继续逛逛吧～")
         game["step"] += 1
+        game["button_token"] = secrets.token_hex(4)
         if game["step"] >= game["steps"]:
             self.state.pending_travel = None
-            lines.append("鱼塘的轮廓出现在前方，大肥鱼一路摇着尾巴回家啦。")
+            if game.get("rewards_staged"):
+                user.rice += game["earned_rice"]
+                user.tokens += game["earned_tokens"]
+                for keepsake in game.get("keepsakes", []):
+                    user.keepsakes[keepsake] = user.keepsakes.get(keepsake, 0) + 1
+            lines.append("鱼塘的轮廓出现在前方，我摇着尾巴带你们回家啦。")
             lines.append(
                 f"本趟收获：白饭 +{game['earned_rice']} · Token +{game['earned_tokens']}。"
             )
-            return ActionResult(
+            if game.get("keepsakes"):
+                lines.append("这趟与朋友留下的回忆：" + "、".join(game["keepsakes"]) + "。")
+            if game.get("rewards_staged"):
+                lines.append(
+                    f"一路带回的白饭 ×{game['earned_rice']}、Token ×{game['earned_tokens']}，现在一起交给你啦！"
+                )
+            else:
+                lines.append("这是更新前开始的旅程，沿途奖励已经逐段放进背包，不会再重复发放啦。")
+            result = ActionResult(
                 title="平安返塘",
                 lines=lines,
                 buttons=self._game_result_buttons(),
-                deltas={"白饭": 1 if pick == "1" else 0, "Token": 1 if pick == "2" else 0},
+                deltas=(
+                    {"白饭": game["earned_rice"], "Token": game["earned_tokens"]}
+                    if game.get("rewards_staged")
+                    else {"白饭": rice_gain, "Token": token_gain}
+                ),
             )
+            return result
         return self._travel_card(game, lines)
 
     def _adventure_card(self, game: Dict, lines: Optional[List[str]] = None) -> ActionResult:
@@ -2056,8 +2267,8 @@ class Pond:
         if game["node"] == "start":
             choices = ("帮忙", "探索", "绕行")
             hints = [
-                f"帮忙：活力 -{cfg.help_energy:g}，心情 +{cfg.mood_gain:g}，获得「{item}」。",
-                f"探索：活力 -{cfg.explore_energy:g}，查看线索后可选择深入或返回。",
+                f"帮忙：活力 -{cfg.help_energy:g}，我会试着帮帮忙；",
+                f"探索：活力 -{cfg.explore_energy:g}，跟我一起看看盒子里藏着什么；",
                 "绕行：结束本次奇遇，无额外收益或消耗。",
             ]
         else:
@@ -2067,16 +2278,17 @@ class Pond:
                 f"深入：再耗 {cfg.deep_energy:g} 活力，{cfg.success_chance:.0%} 概率找到「{item}」并增加心情 {cfg.mood_gain:g}；",
                 f"否则心情 -{cfg.fail_mood_loss:g}。返回：安全结束，不再消耗活力。",
             ]
+        button_token = game.setdefault("button_token", secrets.token_hex(4))
         return ActionResult(
             event="game_open",
             title=f"鱼塘奇遇 · {title}",
             lines=(lines or [intro])
             + hints
             + [
-                f"由 {game['name']} 选择，{cfg.expire_min} 分钟内完成；超时不返还已消耗活力。",
-                "每人每天一次，开场即占用次数；绕行、返回或超时也会结束今日机会。",
+                f"由 {game['name']} 带我出发，{cfg.expire_min} 分钟内一起把这段故事走完吧。",
+                "今天每人都能陪我来一次，先听故事再选下一步；平安返回或把事情办完才算结束。",
             ],
-            buttons=[Button(choice, f"养鱼 奇遇 {choice}@{game['token']}") for choice in choices]
+            buttons=[Button(choice, f"养鱼 奇遇 {choice}@{button_token}") for choice in choices]
             + [Button("更多", "养鱼 更多")],
         )
 
@@ -2121,14 +2333,15 @@ class Pond:
                 "uid": uid,
                 "name": user.display_name,
                 "node": "start",
-                "token": str(int(self.clock() * 1000)),
+                "button_token": secrets.token_hex(4),
                 "expires": self.clock() + cfg.expire_min * 60,
             }
             self.state.pending_adventure = game
             user.last_adventure_day = day
         if not pick:
             return self._adventure_card(game)
-        if game["uid"] != uid or (token and token != game["token"]):
+        current_button_token = game.get("button_token", game.get("token"))
+        if game["uid"] != uid or (token and token != current_button_token):
             return ActionResult(
                 ok=False,
                 title="请让发起者选择",
@@ -2152,16 +2365,18 @@ class Pond:
         fish.energy -= cost
         if pick == "探索":
             game["node"] = "deep"
+            game["button_token"] = secrets.token_hex(4)
             result = self._adventure_card(game, ["它沿着线索游到石缝前，发现里面藏着一个旧盒子。"])
             result.deltas = {"活力": -cost}
             return result
         self.state.pending_adventure = None
         if pick in ("绕行", "返回"):
-            return ActionResult(
+            result = ActionResult(
                 title="平安归来",
-                lines=["它记住了这处风景，甩甩尾巴游回鱼塘。今日奇遇结束。"],
+                lines=["我记住了这处风景，甩甩尾巴游回鱼塘。今天的奇遇到这里就结束啦。"],
                 buttons=self._game_result_buttons(),
             )
+            return result
         won = pick == "帮忙" or self.rng.random() < cfg.success_chance
         _, _, help_text, item = STORIES[game["story"]]
         before = fish.mood
@@ -2188,7 +2403,7 @@ class Pond:
         ):
             self.state.story_flags.append("crab_helped")
             lines.append("小蟹记住了你们的鱼塘，以后也许会来串门。")
-        return self._commit(
+        result = self._commit(
             user,
             "adventure",
             {"活力": -cost, "心情": fish.mood - before},
@@ -2196,6 +2411,7 @@ class Pond:
             cfg.exp,
             title="奇遇归来",
         )
+        return result
 
     def _do_keepsakes(self, uid: str, name: str, arg: Optional[str]) -> ActionResult:
         self._touch()
@@ -2211,7 +2427,11 @@ class Pond:
         )
 
     def _guess_buttons(self, game: Dict) -> List[Button]:
-        return [Button(str(n), f"养鱼 猜鱼 {n}") for n in range(game["low"], game["high"] + 1)] + [
+        token = game.get("token", "")
+        return [
+            Button(str(n), f"养鱼 猜鱼 {n}@{token}")
+            for n in range(game["low"], game["high"] + 1)
+        ] + [
             Button("更多", "养鱼 更多")
         ]
 
@@ -2221,7 +2441,7 @@ class Pond:
             return gate
         cfg, fish = self.cfg.guess, self.state.fish
         game = self.state.pending_guess.get(uid)
-        pick = (arg or "").strip()
+        pick, _, token = (arg or "").strip().partition("@")
         if not pick:
             if game:
                 return ActionResult(
@@ -2249,6 +2469,7 @@ class Pond:
                 "low": 1,
                 "high": 10,
                 "left": cfg.attempts,
+                "token": secrets.token_hex(8),
                 "expires": self.clock() + cfg.expire_min * 60,
             }
             self.state.pending_guess[uid] = game
@@ -2271,6 +2492,13 @@ class Pond:
                 ok=False,
                 title="没有开局",
                 lines=["先发「猜鱼」开局；超时的游戏已结束。"],
+                buttons=self._main_buttons(),
+            )
+        if token and token != game.get("token"):
+            return ActionResult(
+                ok=False,
+                title="这轮猜鱼已结束",
+                lines=["这是旧按钮啦，发「猜鱼」查看当前进度。"],
                 buttons=self._main_buttons(),
             )
         if pick not in {str(n) for n in range(game["low"], game["high"] + 1)}:
@@ -2316,7 +2544,15 @@ class Pond:
             return gate
         cfg, fish = self.cfg.treasure, self.state.fish
         game = self.state.pending_treasure
-        step = (arg or "").strip()
+        step, _, relay_token = (arg or "").strip().partition("@")
+        if relay_token:
+            if not game or relay_token != game.get("token"):
+                return ActionResult(
+                    ok=False,
+                    title="这轮寻宝已结束",
+                    lines=["这是上一轮的接力按钮，当前寻宝进度没有改变。"],
+                    buttons=self._main_buttons(),
+                )
         roles = ("探路", "搬石", "开箱")
         if not game:
             if step:
@@ -2329,11 +2565,19 @@ class Pond:
             remain = self._cooldown_left("treasure", cfg.cooldown_min)
             if remain:
                 return self._cd_busy("寻宝", remain)
-            game = {"got": {}, "expires": self.clock() + cfg.expire_min * 60}
+            game = {
+                "got": {},
+                "token": secrets.token_hex(8),
+                "expires": self.clock() + cfg.expire_min * 60,
+            }
             self.state.pending_treasure = game
             fish.cooldowns["treasure"] = self.clock()
         expected = roles[len(game["got"])]
-        buttons = [Button(f"接力：{expected}", f"养鱼 寻宝 {expected}"), Button("更多", "养鱼 更多")]
+        relay_token = game.setdefault("token", secrets.token_hex(8))
+        buttons = [
+            Button(f"接力：{expected}", f"养鱼 寻宝 {expected}@{relay_token}"),
+            Button("更多", "养鱼 更多"),
+        ]
         if not step:
             return ActionResult(
                 title="合力寻宝",
@@ -2356,13 +2600,15 @@ class Pond:
         game["got"][uid] = user.display_name
         if len(game["got"]) < len(roles):
             next_role = roles[len(game["got"])]
+            next_token = secrets.token_hex(8)
+            game["token"] = next_token
             return ActionResult(
                 title="寻宝接力",
                 lines=[
                     f"{user.display_name} 完成了{step}！进度 {len(game['got'])}/3，等另一位鱼友「寻宝 {next_role}」。"
                 ],
                 buttons=[
-                    Button(f"接力：{next_role}", f"养鱼 寻宝 {next_role}"),
+                    Button(f"接力：{next_role}", f"养鱼 寻宝 {next_role}@{next_token}"),
                     Button("更多", "养鱼 更多"),
                 ],
             )
@@ -2472,6 +2718,9 @@ class Pond:
             if total < cost:
                 buttons.append(Button(f"捐给{decor}·1份", f"养鱼 建设 {decor}"))
         buttons.extend([Button("纪念册", "养鱼 纪念册"), Button("更多", "养鱼 更多")])
+        if target:
+            buttons.extend(self._daily_buttons(include_minigames=False))
+            buttons.append(Button("🎮 小游戏", "养鱼 小游戏"))
         return ActionResult(title="共建鱼塘", lines=lines, buttons=buttons)
 
     def _memorial_snapshot(self) -> Dict:

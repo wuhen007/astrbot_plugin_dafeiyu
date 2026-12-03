@@ -58,7 +58,7 @@ def test_action_plain():
     assert "▶ 投喂" in t
     assert "饱腹 +22" in t
     assert "[🫧 逗鱼]" in t and "[💧 净水]" in t
-    assert "[🍙 加餐]" not in t
+    assert "[🍙 加餐]" in t
 
 
 def test_not_ok_plain():

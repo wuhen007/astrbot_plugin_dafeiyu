@@ -16,6 +16,8 @@ from pathlib import Path
 
 import pytest
 
+from game.state import UserInfo
+
 ROOT = Path(__file__).resolve().parents[1]
 
 PLAIN_CLS = None  # 由 stub 注入
@@ -409,6 +411,73 @@ def test_button_rows_layout(plugin):
     assert rows[0].action_timeout == 86400
 
 
+def test_travel_and_adventure_choices_use_private_callback_payloads(plugin):
+    main, p, _ = plugin
+    from game.engine import ActionResult, Button
+
+    result = ActionResult(
+        title="stateful choices",
+        lines=[],
+        buttons=[
+            Button("路线一", "养鱼 游历 1@trip-secret"),
+            Button("路线二", "养鱼 奇遇 探索@story-secret"),
+            Button("📚 更多", "养鱼 更多"),
+        ],
+    )
+    rows = p._build_rows(result)
+    keyboard = main._build_keyboard_locally(rows)
+    buttons = [button for row in keyboard["content"]["rows"] for button in row["buttons"]]
+    visible_commands = " ".join(row.fallback_text or "" for row in rows)
+
+    assert buttons[0]["action"]["type"] == 1
+    assert buttons[0]["id"].startswith("dfy:")
+    assert buttons[0]["action"]["data"].startswith("dfycb:游历:1@")
+    assert "trip-secret" not in buttons[0]["render_data"]["label"]
+    assert buttons[0]["action"]["data"].endswith("1@trip-secret")
+    assert buttons[1]["action"]["type"] == 1
+    assert buttons[1]["action"]["data"].endswith("探索@story-secret")
+    assert buttons[2]["action"]["type"] == 2
+    assert buttons[2]["action"]["data"] == "/养鱼 更多"
+    assert "/养鱼 游历 1" in visible_commands
+    assert "/养鱼 奇遇 探索" in visible_commands
+    assert "trip-secret" not in visible_commands
+    assert "story-secret" not in visible_commands
+    assert "unsupport_tips" not in buttons[0]["action"]
+    assert "unsupport_tips" not in buttons[1]["action"]
+
+
+@pytest.mark.parametrize("registered", [False, True])
+@pytest.mark.parametrize("action_prefix", ["dfy:cb:", "dfycb:"])
+def test_stateful_button_callback_routes_trip_choice_without_exposing_token(plugin, registered, action_prefix):
+    main, plugin_instance, _ = plugin
+    commands = []
+
+    async def capture(_event, command, arg=None):
+        commands.append((command, arg))
+        yield _event.plain_result("已选择路线")
+
+    plugin_instance._dispatch = capture
+    pond = plugin_instance._get_pond(FakeEvent())
+    pond.state.users["u1"] = UserInfo(
+        display_name="小明", nick_set=True, travel_tickets=1, liangdi_seen=True
+    )
+    pond.state.pending_travel = {
+        "uid": "u1", "name": "小明", "steps": 3, "step": 1,
+        "earned_rice": 0, "earned_tokens": 0, "rewards_staged": True,
+        "button_token": "trip-secret", "expires": time.time() + 1800,
+    }
+    callback_data = "dfycb:游历:2@trip-secret"
+    interaction = types.SimpleNamespace(
+        action_id=f"{action_prefix}游历:2@trip-secret",
+        data=({"cmd": "/养鱼 游历 2", "callback_data": callback_data}
+              if registered else callback_data),
+    )
+    results = _run(_gather(plugin_instance.on_button(FakeEvent(interaction=interaction))))
+
+    assert commands == [("游历", "2@trip-secret")]
+    assert results
+
+
 def test_games_and_more_menus_fit_three_columns(plugin):
     main, p, tmp = plugin
     for command in ("小游戏", "更多"):
@@ -468,6 +537,241 @@ def test_command_button_shim_builds_locally_on_db_lock(plugin, monkeypatch):
     assert btn["action"]["enter"] is True
     assert btn["action"]["unsupport_tips"] == "请直接发送：/投喂"
     assert "database" not in str(kb)  # 键盘构建成功，不再抛库锁
+
+
+def test_command_button_patch_skips_old_adapter_without_keyboard_parser(plugin, monkeypatch):
+    main, _, _ = plugin
+
+    class OldTarget:
+        pass
+
+    monkeypatch.setitem(
+        sys.modules,
+        "astrbot.core.platform.sources.qqofficial.qqofficial_message_event",
+        types.SimpleNamespace(QQOfficialMessageEvent=OldTarget),
+    )
+
+    assert main._install_command_button_patch() is False
+    assert not hasattr(OldTarget, "_dfy_cmd_patched")
+
+
+def test_command_button_patch_does_not_rewrite_foreign_command_buttons(plugin, monkeypatch):
+    main, _, _ = plugin
+    calls = []
+
+    class FakeTarget:
+        @staticmethod
+        def _parse_keyboard(message_chain):
+            calls.append(message_chain)
+            return {"original": True}
+
+    monkeypatch.setitem(
+        sys.modules,
+        "astrbot.core.platform.sources.qqofficial.qqofficial_message_event",
+        types.SimpleNamespace(QQOfficialMessageEvent=FakeTarget),
+    )
+    assert main._install_command_button_patch() is True
+    foreign = main.ActionRow(
+        buttons=[
+            main.Button(
+                id="other:cmd", label="别家", action=main.CallbackAction(data={"cmd": "/别家 操作"})
+            )
+        ]
+    )
+
+    assert FakeTarget._parse_keyboard(types.SimpleNamespace(chain=[foreign])) == {"original": True}
+    assert len(calls) == 1
+
+
+def test_command_button_patch_upgrades_a_legacy_patch_and_restores_it(plugin, monkeypatch):
+    main, plugin_instance, _ = plugin
+
+    class FakeTarget:
+        @staticmethod
+        def _parse_keyboard(message_chain):
+            return {"original": True}
+
+    original = FakeTarget._parse_keyboard
+
+    def shim(message_chain):
+        return original(message_chain)
+
+    old_shim = types.FunctionType(shim.__code__, vars(main), closure=shim.__closure__)
+    old_shim.__qualname__ = "_install_command_button_patch.<locals>.shim"
+    FakeTarget._parse_keyboard = staticmethod(old_shim)
+    FakeTarget._dfy_cmd_patched = True
+    monkeypatch.setitem(
+        sys.modules,
+        "astrbot.core.platform.sources.qqofficial.qqofficial_message_event",
+        types.SimpleNamespace(QQOfficialMessageEvent=FakeTarget),
+    )
+
+    assert main._install_command_button_patch() is True
+    assert FakeTarget._parse_keyboard is not old_shim
+    _run(plugin_instance.terminate())
+    assert FakeTarget._parse_keyboard is original
+    assert not hasattr(FakeTarget, "_dfy_cmd_patched")
+
+
+def test_command_button_patch_leaves_foreign_wrapper_over_legacy_patch(plugin, monkeypatch, caplog):
+    main, _, _ = plugin
+
+    def legacy_shim(message_chain):
+        return {"legacy": message_chain}
+
+    original = legacy_shim
+
+    def foreign_wrapper(message_chain):
+        return {"foreign": original(message_chain)}
+
+    target = type("FakeTarget", (), {
+        "_parse_keyboard": staticmethod(foreign_wrapper),
+        "_dfy_cmd_patched": True,
+    })
+    monkeypatch.setitem(
+        sys.modules,
+        "astrbot.core.platform.sources.qqofficial.qqofficial_message_event",
+        types.SimpleNamespace(QQOfficialMessageEvent=target),
+    )
+
+    assert main._install_command_button_patch() is False
+    assert target._parse_keyboard is foreign_wrapper
+    assert target._dfy_cmd_patched
+    assert "请重启 AstrBot" in caplog.text
+
+
+def test_terminate_restores_qq_keyboard_parser(plugin, monkeypatch):
+    main, plugin_instance, _ = plugin
+
+    class FakeTarget:
+        @staticmethod
+        def _parse_keyboard(message_chain):
+            return {"original": True}
+
+    original = FakeTarget._parse_keyboard
+    monkeypatch.setitem(
+        sys.modules,
+        "astrbot.core.platform.sources.qqofficial.qqofficial_message_event",
+        types.SimpleNamespace(QQOfficialMessageEvent=FakeTarget),
+    )
+    assert main._install_command_button_patch() is True
+
+    _run(plugin_instance.terminate())
+
+    assert FakeTarget._parse_keyboard is original
+
+
+def test_terminate_disables_shim_inside_foreign_keyboard_wrapper(plugin, monkeypatch):
+    main, plugin_instance, _ = plugin
+
+    class FakeTarget:
+        @staticmethod
+        def _parse_keyboard(message_chain):
+            return {"original": True}
+
+    monkeypatch.setitem(
+        sys.modules,
+        "astrbot.core.platform.sources.qqofficial.qqofficial_message_event",
+        types.SimpleNamespace(QQOfficialMessageEvent=FakeTarget),
+    )
+    assert main._install_command_button_patch() is True
+    original = FakeTarget._parse_keyboard
+
+    def foreign_wrapper(message_chain):
+        return {"foreign": original(message_chain)}
+
+    FakeTarget._parse_keyboard = staticmethod(foreign_wrapper)
+    button = main.Button(id="dfy:投喂", label="投喂", action=main.CallbackAction(data={"cmd": "/养鱼 投喂"}))
+    chain = types.SimpleNamespace(chain=[main.ActionRow(buttons=[button])])
+    assert "content" in FakeTarget._parse_keyboard(chain)["foreign"]
+
+    _run(plugin_instance.terminate())
+
+    assert FakeTarget._parse_keyboard is foreign_wrapper
+    assert FakeTarget._parse_keyboard(chain) == {"foreign": {"original": True}}
+    assert not hasattr(FakeTarget, "_dfy_cmd_patched")
+
+
+def test_dispatch_without_optional_button_api_still_returns_plain_result(plugin, monkeypatch):
+    main, plugin_instance, _ = plugin
+    event = FakeEvent(message_str="/养鱼")
+    event.get_button_interaction = None
+
+    results = _run(_gather(plugin_instance._dispatch(event, "养鱼")))
+
+    assert results
+    assert _texts(results[-1])
+
+
+def test_command_parser_does_not_match_action_words_inside_nickname(plugin, monkeypatch):
+    _, plugin_instance, _ = plugin
+    event = FakeEvent(message_str="/养鱼 昵称 我喜欢玩耍1")
+    commands = []
+
+    async def capture(_event, command, arg=None):
+        commands.append((command, arg))
+        if False:
+            yield None
+
+    monkeypatch.setattr(plugin_instance, "_dispatch", capture)
+    _run(_gather(plugin_instance._yangyu(event)))
+
+    assert commands == [("昵称", "我喜欢玩耍1")]
+
+
+def test_command_parser_does_not_route_unknown_subcommand_to_action(plugin, monkeypatch):
+    _, plugin_instance, _ = plugin
+    event = FakeEvent(message_str="/养鱼 随便投喂")
+    commands = []
+
+    async def capture(_event, command, arg=None):
+        commands.append((command, arg))
+        if False:
+            yield None
+
+    monkeypatch.setattr(plugin_instance, "_dispatch", capture)
+    _run(_gather(plugin_instance._yangyu(event)))
+
+    assert commands == [("养鱼", None)]
+
+
+@pytest.mark.parametrize("separator", ["\t", "\n", "   "])
+def test_command_parser_accepts_whitespace_between_action_and_argument(
+    plugin, monkeypatch, separator
+):
+    _, plugin_instance, _ = plugin
+    event = FakeEvent(message_str=f"养鱼 昵称{separator}小鲸鱼")
+    commands = []
+
+    async def capture(_event, command, arg=None):
+        commands.append((command, arg))
+        if False:
+            yield None
+
+    monkeypatch.setattr(plugin_instance, "_dispatch", capture)
+    _run(_gather(plugin_instance._yangyu(event)))
+
+    assert commands == [("昵称", "小鲸鱼")]
+
+
+def test_button_routes_complete_multistep_argument(plugin, monkeypatch):
+    _, plugin_instance, _ = plugin
+    commands = []
+
+    async def capture(_event, command, arg=None):
+        commands.append((command, arg))
+        if False:
+            yield None
+
+    monkeypatch.setattr(plugin_instance, "_dispatch", capture)
+    interaction = types.SimpleNamespace(
+        action_id="dfy:玩耍|1@{{SECRET_9b913e53}}|泡泡",
+        data={"cmd": "/养鱼 玩耍 1@{{SECRET_9b913e53}}", "act": "玩耍", "arg": "1@{{SECRET_9b913e53}}"},
+    )
+
+    _run(_gather(plugin_instance.on_button(FakeEvent(interaction=interaction))))
+
+    assert commands == [("玩耍", "1@{{SECRET_9b913e53}}")]
 
 
 def test_command_button_shim_passes_foreign_buttons(plugin, monkeypatch):
@@ -545,8 +849,8 @@ def test_commands_share_one_source_and_bare_aliases_are_restricted(plugin):
     assert "档案" not in main._ALIAS_NAMES
     assert "/帮助" in main._ALIAS_NAMES
     assert "面板" not in main._ALIAS_NAMES and "/面板" in main._ALIAS_NAMES
-    assert main._ACTION_RE.search("养鱼 面板").group(1) == "面板"
-    results = _run(_gather(p.cmd_yangyu(FakeEvent(message_str="#面板"))))
+    assert main._LABEL_MAX == 10
+    results = _run(_gather(p.cmd_yangyu(FakeEvent(message_str="/面板"))))
     assert any("鱼籽" in text for text in _texts(results[-1]))
 
 
@@ -568,7 +872,7 @@ def test_metadata_is_single_version_source_and_contains_market_fields(plugin):
     main, p, tmp = plugin
     text = (main.PLUGIN_DIR / "metadata.yaml").read_text(encoding="utf-8")
     assert f'version: "{main._PLUGIN_VERSION}"' in text
-    assert main._PLUGIN_VERSION == "2.3.3"
+    assert main._PLUGIN_VERSION == "2.4.0"
     assert "display_name:" in text and "support_platforms:" in text
     assert "  - aiocqhttp" in text
 
@@ -590,6 +894,92 @@ def test_disabled_sticker_source_does_not_fetch_index(plugin, monkeypatch):
     monkeypatch.setattr(main.sticker_src, "load_index", unexpected_request)
     result = types.SimpleNamespace(event="message", title="投喂")
     assert p._get_sticker(result, None) is None
+
+
+@pytest.mark.parametrize(
+    ("title", "expected"),
+    [
+        ("每日打卡", "sign"),
+        ("猜鱼心思", "guess"),
+        ("猜鱼结算", "guess"),
+        ("寻宝接力", "treasure"),
+        ("寻宝成功", "treasure"),
+        ("大肥鱼游历", "travel"),
+        ("平安返塘", "travel"),
+        ("鱼塘奇遇 · 月下散步", "adventure"),
+        ("奇遇归来", "adventure"),
+        ("鱼塘运动会", "sports"),
+        ("大肥鱼的今日手记", "diary"),
+        ("贡献排行", "rank"),
+    ],
+)
+def test_sticker_matching_covers_each_interaction_result(plugin, title, expected):
+    main, p, _ = plugin
+    result = types.SimpleNamespace(event="message", title=title, lines=[], data={})
+
+    assert p._sticker_key(result) == expected
+
+
+def test_sticker_matching_uses_outcome_copy_and_varies_by_interaction(plugin, monkeypatch):
+    main, p, _ = plugin
+    selections = []
+    monkeypatch.setattr(main.sticker_src, "load_index", lambda *args, **kwargs: [{}])
+
+    def capture(stickers, tags, keywords, rng, **kwargs):
+        selections.append((set(tags), rng.getrandbits(64)))
+        return None
+
+    monkeypatch.setattr(main.sticker_src, "pick_sticker", capture)
+    pond = types.SimpleNamespace(
+        state=types.SimpleNamespace(
+            fish=types.SimpleNamespace(satiety=50, mood=50, weight=50)
+        )
+    )
+    results = [
+        types.SimpleNamespace(
+            event="message", title="猜鱼心思", lines=["猜中了！大肥鱼开心地吐泡泡。"], data={}
+        ),
+        types.SimpleNamespace(
+            event="message", title="猜鱼心思", lines=["没猜中，大肥鱼委屈地缩到水草后面。"], data={}
+        ),
+    ]
+
+    for result in results:
+        p._get_sticker(result, pond)
+
+    assert selections[0][0] != selections[1][0]
+    assert selections[0][1] != selections[1][1]
+
+
+def test_get_sticker_filters_to_candidates_matching_result_tags(plugin, monkeypatch):
+    main, p, _ = plugin
+    candidates = [
+        {"alt": "大肥鱼吃饭", "tags": ["吃饭"], "large": "rice"},
+        {"alt": "大肥鱼大笑", "tags": ["开心"], "large": "happy"},
+    ]
+    monkeypatch.setattr(main.sticker_src, "load_index", lambda *args, **kwargs: candidates)
+    monkeypatch.setattr(main.sticker_src, "load_manifest", lambda *args, **kwargs: {})
+    selected = []
+
+    def capture(sticker, *args, **kwargs):
+        selected.append(sticker)
+        return sticker["large"]
+
+    monkeypatch.setattr(main.sticker_src, "download_sticker", capture)
+    pond = types.SimpleNamespace(
+        state=types.SimpleNamespace(
+            fish=types.SimpleNamespace(satiety=50, mood=50, weight=50)
+        )
+    )
+    result = types.SimpleNamespace(
+        event="message",
+        title="猜鱼心思",
+        lines=["大肥鱼开心地猜中了！"],
+        data={},
+    )
+
+    assert p._get_sticker(result, pond) == "happy"
+    assert selected == [candidates[1]]
 
 
 def test_markdown_filter_only_removes_button_hint_line(plugin):
@@ -708,7 +1098,7 @@ def test_adventure_text_choice_and_new_commands(plugin, prefix):
     _run(_gather(p.cmd_yangyu(FakeEvent(message_str=prefix + "奇遇"))))
     game = _saved_state(tmp)["pending_adventure"]
     results = _run(
-        _gather(p.cmd_yangyu(FakeEvent(message_str=prefix + "奇遇 帮忙@" + game["token"])))
+        _gather(p.cmd_yangyu(FakeEvent(message_str=prefix + "奇遇 帮忙@" + game["button_token"])))
     )
     assert any("纪念物" in text for text in _texts(results[-1]))
     assert _saved_state(tmp)["pending_adventure"] is None
@@ -724,8 +1114,13 @@ def test_adventure_button_roundtrip(plugin):
     results = _run(_gather(p.cmd_yangyu(FakeEvent(message_str="/奇遇"))))
     button = _rows(results[-1], main)[0].buttons[0]
     data = button.action.data
-    assert data["act"] == "奇遇" and data["arg"].startswith("帮忙@")
-    inter = types.SimpleNamespace(action_id=button.id, data=data)
+    assert data["cmd"] == "/养鱼 奇遇 帮忙"
+    assert "@" not in data["cmd"]
+    callback_data = (
+        main._build_keyboard_locally(_rows(results[-1], main))
+        ["content"]["rows"][0]["buttons"][0]["action"]["data"]
+    )
+    inter = types.SimpleNamespace(action_id=button.id, data=callback_data)
     results = _run(_gather(p.on_button(FakeEvent(interaction=inter))))
     assert any("奇遇归来" in text for text in _texts(results[-1]))
     assert _saved_state(tmp)["users"]["u1"]["keepsakes"]

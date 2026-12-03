@@ -4,6 +4,7 @@
 """
 
 import random
+import time
 
 import pytest
 
@@ -41,7 +42,7 @@ def make_pond(**cfgkw):
 
 
 # ---------- 基础动作 ----------
-def test_daily_menu_hides_cooldowns_and_suggests_other_interactions():
+def test_daily_menu_keeps_cooldowns_visible_and_suggests_other_interactions():
     pond, clock = make_pond(start_satiety=30)
     assert pond.handle("u1", "小明", "投喂").ok
     user = pond.state.users["u1"]
@@ -59,12 +60,9 @@ def test_daily_menu_hides_cooldowns_and_suggests_other_interactions():
         "养鱼 净水",
         "养鱼 钓鱼",
     ):
-        assert command not in commands
-    for label in ("投喂", "加餐", "逗鱼", "净水", "钓鱼"):
-        assert label in text
-    assert "刚才我们一起" in text
-    assert "这些互动还在休息呢" in text
-    assert "点下面能用的按钮，换个方式陪我吧" in text
+        assert command in commands
+    assert "你刚才陪我玩过" in text
+    assert "其他鱼友也能继续陪我玩" in text
     assert "养鱼 签到" in commands
     assert "养鱼 许愿" in commands
 
@@ -79,7 +77,7 @@ def test_daily_menu_invitation_reflects_available_care_actions():
     assert "想把水弄干净" in text
 
 
-def test_daily_menu_suggests_only_available_non_care_actions():
+def test_daily_menu_suggests_shared_sign_in_and_fishing_options():
     pond, _ = make_pond(start_satiety=95, start_mood=95, start_clean=95)
     pond.handle("u1", "小明", "签到")
     user = pond.state.users["u1"]
@@ -89,8 +87,413 @@ def test_daily_menu_suggests_only_available_non_care_actions():
 
     assert "我今天状态不错" in text
     assert "钓钓鱼" in text
-    assert "签个到" not in text
     assert "许个愿" not in text
+
+
+def test_group_menu_keeps_basic_actions_visible_when_one_user_is_on_cooldown():
+    pond, clock = make_pond(start_satiety=30)
+    pond.handle("u1", "小明", "投喂")
+
+    result = pond.handle("u2", "小红", "更多", "日常")
+    commands = {button.command for button in result.buttons}
+
+    assert "养鱼 投喂" in commands
+    assert "养鱼 加餐" in commands
+    assert "养鱼 逗鱼" in commands
+    assert "养鱼 净水" in commands
+    assert "养鱼 钓鱼" in commands
+    assert "养鱼 签到" in commands
+
+
+def test_group_action_result_keeps_completed_action_if_another_user_can_use_it():
+    pond, _ = make_pond(start_satiety=30)
+
+    result = pond.handle("u1", "小明", "投喂")
+
+    assert "养鱼 投喂" in {button.command for button in result.buttons}
+
+
+def test_fishing_chest_reward_reports_the_rice_that_was_granted():
+    pond, _ = make_pond()
+
+    class ChestRng:
+        @staticmethod
+        def random():
+            return 0.99
+
+        @staticmethod
+        def choice(items):
+            return items[0]
+
+    pond.rng = ChestRng()
+    result = pond.handle("u1", "小明", "钓鱼")
+
+    assert result.ok
+    assert result.deltas["白饭"] == 4
+    assert result.deltas["Token"] == 1
+    assert any("白饭 ×3" in line for line in result.lines)
+
+
+def test_returning_after_grace_period_ends_fish_before_care_action():
+    pond, clock = make_pond(
+        start_satiety=10,
+        decay_satiety=1,
+        decay_mood=0,
+        decay_clean=0,
+        regen_energy=0,
+        hunger_zero_grace_hours=5,
+    )
+    clock.advance_hours(20)
+
+    result = pond.handle("u1", "小明", "投喂")
+
+    assert not result.ok
+    assert result.event == "blocked"
+    assert pond.state.status == "ended"
+
+
+def test_expired_pending_guess_does_not_block_diary():
+    pond, clock = make_pond()
+    pond.handle("u1", "小明", "投喂")
+    pond.state.pending_guess["u1"] = {
+        "hidden": 4, "low": 1, "high": 10, "left": 3, "expires": clock() - 1
+    }
+
+    result = pond.handle("u1", "小明", "日记")
+
+    assert result.title == "大肥鱼的今日手记"
+    assert "u1" not in pond.state.pending_guess
+
+
+def test_rescue_pauses_existing_minigame_deadlines_until_resolved():
+    pond, clock = make_pond()
+    now = clock()
+    pond.state.pending_play = {
+        "hidden": 1, "opened_by": "u1", "opened_by_name": "小明", "opened_at": now,
+        "expires": now + 300,
+        "boosted": False,
+    }
+    pond.state.pending_guess["u1"] = {
+        "hidden": 4, "low": 1, "high": 10, "left": 3, "token": "guess",
+        "expires": now + 300
+    }
+    pond.state.pending_travel = {
+        "uid": "u1", "name": "小明", "steps": 3, "step": 1, "earned_rice": 0,
+        "earned_tokens": 0, "button_token": "trip", "expires": now + 300,
+    }
+    pond.state.pending_rescue = {
+        "kind": "泡泡", "text": "大肥鱼被泡泡困住了", "need": 2, "got": {},
+        "started_at": now, "expires": now + 600,
+    }
+    clock.advance(400)
+
+    pond.handle("u2", "小红", "更多")
+
+    assert pond.state.pending_play is not None
+    assert "u1" in pond.state.pending_guess
+    assert pond.state.pending_travel is not None
+
+    pond.state.pending_rescue["need"] = 2
+
+    pond.handle("u1", "小明", "救援")
+    pond.handle("u2", "小红", "救援")
+
+    assert pond.state.pending_play["opened_at"] == now + 400
+    assert pond.state.pending_play["expires"] == now + 700
+    assert pond.state.pending_guess["u1"]["expires"] == now + 700
+    assert pond.state.pending_travel["expires"] == now + 700
+
+
+def test_expired_rescue_also_resumes_suspended_game_timeouts():
+    pond, clock = make_pond()
+    pond.handle("u1", "小明", "昵称", "小明")
+    now = clock()
+    pond.state.pending_guess["u1"] = {
+        "hidden": 4, "low": 1, "high": 10, "left": 3, "token": "guess",
+        "expires": now + 120
+    }
+    pond.state.pending_rescue = {
+        "kind": "泡泡", "text": "救援", "need": 2, "got": {"u2": "小红"},
+        "started_at": now, "expires": now + 600,
+    }
+    clock.advance(600)
+
+    pond.handle("u1", "小明", "养鱼")
+
+    assert pond.state.pending_rescue is None
+    assert pond.state.pending_guess["u1"]["expires"] == now + 720
+
+
+def test_new_travel_rewards_are_paid_only_on_return_and_report_totals():
+    pond, clock = make_pond()
+    user = UserInfo(display_name="小明", nick_set=True, travel_tickets=1, liangdi_seen=True)
+    pond.state.users["u1"] = user
+    user.rice = 0
+    user.tokens = 0
+    pond.state.pending_travel = {
+        "uid": "u1", "name": "小明", "steps": 2, "step": 0, "earned_rice": 0,
+        "earned_tokens": 0, "keepsakes": [], "rewards_staged": True,
+        "button_token": "new-trip",
+        "friend_encountered": True,
+        "expires": clock() + 1800,
+    }
+
+    class NoEncounterRng:
+        @staticmethod
+        def random():
+            return 0.99
+
+        @staticmethod
+        def randrange(stop):
+            return 0
+
+        @staticmethod
+        def randint(a, b):
+            return a
+
+    pond.rng = NoEncounterRng()
+    pond.state.users["u1"].liangdi_seen = True
+    user.last_bonus_day = time.strftime("%Y-%m-%d", time.localtime(clock()))
+    first = pond.handle("u1", "小明", "游历", "1@new-trip")
+    assert first.title == "大肥鱼游历"
+    assert user.rice == 0 and user.tokens == 0
+    token = pond.state.pending_travel["button_token"]
+    finished = pond.handle("u1", "小明", "游历", f"2@{token}")
+
+    assert finished.title == "平安返塘"
+    assert user.rice == 1 and user.tokens == 1
+    assert finished.deltas == {"白饭": 1, "Token": 1}
+
+
+def test_staged_travel_rewards_do_not_exceed_one_of_each_currency():
+    pond, clock = make_pond()
+    pond.state.users["u1"] = UserInfo(
+        display_name="小明", nick_set=True, rice=0, tokens=0,
+        last_bonus_day=time.strftime("%Y-%m-%d", time.localtime(clock())),
+    )
+    pond.state.pending_travel = {
+        "uid": "u1", "name": "小明", "steps": 3, "step": 0,
+        "earned_rice": 1, "earned_tokens": 1, "friend_encountered": True,
+        "keepsakes": [], "rewards_staged": True, "button_token": "trip",
+        "expires": clock() + 1800,
+    }
+
+    class NoEncounterRng:
+        @staticmethod
+        def random():
+            return 0.99
+
+        @staticmethod
+        def randrange(stop):
+            return 0
+
+        @staticmethod
+        def randint(a, b):
+            return a
+
+    pond.rng = NoEncounterRng()
+    for _ in range(3):
+        token = pond.state.pending_travel["button_token"]
+        pond.handle("u1", "小明", "游历", f"1@{token}")
+
+    assert pond.state.users["u1"].rice == 1
+    assert pond.state.users["u1"].tokens == 1
+    assert pond.state.pending_travel is None
+
+
+def test_trip_meets_at_most_one_friend_and_pays_capped_rewards_on_return():
+    pond, clock = make_pond()
+    user = UserInfo(display_name="小明", nick_set=True, travel_tickets=1)
+    pond.state.users["u1"] = user
+    user.last_bonus_day = time.strftime("%Y-%m-%d", time.localtime(clock()))
+    user.travel_tickets = 1
+    user.rice = 0
+    user.tokens = 0
+    pond.state.pending_travel = {
+        "uid": "u1", "name": "小明", "steps": 4, "step": 0,
+        "earned_rice": 0, "earned_tokens": 0, "friend_encountered": False,
+        "keepsakes": [], "rewards_staged": True, "button_token": "trip",
+        "expires": clock() + 1800,
+    }
+
+    class EncounterRng:
+        @staticmethod
+        def random():
+            return 0.0
+
+        @staticmethod
+        def randrange(stop):
+            return 0
+
+        @staticmethod
+        def randint(a, b):
+            return a
+
+    pond.rng = EncounterRng()
+    user.liangdi_seen = True
+    outcomes = [pond.handle("u1", "小明", "游历", "1@trip")]
+    assert user.rice == 0 and user.tokens == 0
+    for pick in ("1", "2", "1"):
+        token = pond.state.pending_travel["button_token"]
+        outcomes.append(pond.handle("u1", "小明", "游历", f"{pick}@{token}"))
+
+    text = " ".join(line for outcome in outcomes for line in outcome.lines)
+    assert text.count("遇见老朋友") == 1
+    assert user.keepsakes == {"Claude的旅行纪念": 1}
+    assert user.rice == 1
+    assert user.tokens == 1
+    assert outcomes[-1].deltas == {"白饭": 1, "Token": 1}
+
+
+def test_travel_friend_encounter_is_deferred_until_the_trip_returns():
+    pond, clock = make_pond()
+    user = UserInfo(display_name="小明", nick_set=True, travel_tickets=1)
+    pond.state.users["u1"] = user
+    user.last_bonus_day = time.strftime("%Y-%m-%d", time.localtime(clock()))
+    user.travel_tickets = 1
+    user.rice = 0
+    user.tokens = 0
+    pond.state.pending_travel = {
+        "uid": "u1", "name": "小明", "steps": 2, "step": 0,
+        "earned_rice": 0, "earned_tokens": 0, "friend_encountered": False,
+        "keepsakes": [], "rewards_staged": True, "button_token": "trip",
+        "expires": clock() + 1800,
+    }
+
+    class EncounterThenNoEncounterRng:
+        calls = 0
+
+        @classmethod
+        def random(cls):
+            cls.calls += 1
+            return 0.0 if cls.calls == 1 else 0.99
+
+        @staticmethod
+        def choice(items):
+            return items[0]
+
+        @staticmethod
+        def randrange(stop):
+            return 0
+
+        @staticmethod
+        def randint(a, b):
+            return a
+
+    pond.rng = EncounterThenNoEncounterRng()
+    first = pond.handle("u1", "小明", "游历", "1@trip")
+
+    assert pond.state.pending_travel["friend_encountered"]
+    assert user.rice == 0 and user.tokens == 0 and not user.keepsakes
+    assert any("遇见老朋友" in line for line in first.lines)
+
+    assert pond.state.pending_travel["earned_rice"] == 1
+    assert pond.state.pending_travel["earned_tokens"] == 0
+    token = pond.state.pending_travel["button_token"]
+    finished = pond.handle("u1", "小明", "游历", f"1@{token}")
+
+    assert finished.title == "平安返塘"
+    assert user.rice == 1 and user.tokens == 0
+    assert user.keepsakes == {"Claude的旅行纪念": 1}
+    assert any("Claude" in line for line in pond.state.daily_diary["highlights"])
+    assert "Claude" in " ".join(pond.handle("u1", "小明", "日记").lines)
+
+
+def test_friend_currency_rewards_are_limited_even_after_multiple_route_rewards():
+    pond, clock = make_pond()
+    user = UserInfo(display_name="小明", nick_set=True, travel_tickets=1)
+    pond.state.users["u1"] = user
+    user.last_bonus_day = time.strftime("%Y-%m-%d", time.localtime(clock()))
+    user.rice = 0
+    user.tokens = 0
+    pond.state.pending_travel = {
+        "uid": "u1", "name": "小明", "steps": 3, "step": 0,
+        "earned_rice": 0, "earned_tokens": 0, "friend_encountered": False,
+        "keepsakes": [], "rewards_staged": True, "button_token": "trip",
+        "expires": clock() + 1800,
+    }
+
+    class ClaudeRng:
+        @staticmethod
+        def random():
+            return 0.0
+
+        @staticmethod
+        def randrange(stop):
+            return 0
+
+        @staticmethod
+        def randint(a, b):
+            return a
+
+    pond.rng = ClaudeRng()
+    pond.state.users["u1"].liangdi_seen = True
+    pond.handle("u1", "小明", "游历", "1@trip")
+    assert pond.state.pending_travel["friend_encountered"]
+    assert pond.state.pending_travel["earned_rice"] == 1
+    assert user.rice == user.tokens == 0
+
+    for pick in ("1", "2"):
+        token = pond.state.pending_travel["button_token"]
+        result = pond.handle("u1", "小明", "游历", f"{pick}@{token}")
+
+    assert result.title == "平安返塘"
+    assert user.rice == 1
+    assert user.tokens == 1
+    assert user.keepsakes == {"Claude的旅行纪念": 1}
+
+
+def test_travel_without_friend_awards_at_most_one_of_each_item_per_trip():
+    pond, clock = make_pond()
+    user = UserInfo(display_name="小明", nick_set=True, travel_tickets=1)
+    pond.state.users["u1"] = user
+    user.last_bonus_day = time.strftime("%Y-%m-%d", time.localtime(clock()))
+    user.travel_tickets = 1
+    user.rice = 0
+    user.tokens = 0
+    pond.state.pending_travel = {
+        "uid": "u1", "name": "小明", "steps": 5, "step": 0,
+        "earned_rice": 0, "earned_tokens": 0, "friend_encountered": False,
+        "keepsakes": [], "rewards_staged": True, "button_token": "trip",
+        "expires": clock() + 1800,
+    }
+
+    class NoEncounterRng:
+        @staticmethod
+        def random():
+            return 0.99
+
+        @staticmethod
+        def randrange(stop):
+            return 0
+
+        @staticmethod
+        def randint(a, b):
+            return a
+
+    pond.rng = NoEncounterRng()
+    for _ in range(4):
+        token = pond.state.pending_travel["button_token"]
+        pond.handle("u1", "小明", "游历", f"1@{token}")
+        assert user.rice == 0 and user.tokens == 0
+
+    token = pond.state.pending_travel["button_token"]
+    finished = pond.handle("u1", "小明", "游历", f"2@{token}")
+
+    assert finished.title == "平安返塘"
+    assert user.rice == 1 and user.tokens == 1
+
+
+def test_new_daily_signin_only_banks_one_travel_ticket():
+    pond, _ = make_pond()
+    user = UserInfo(display_name="小明", nick_set=True)
+    pond.state.users["u1"] = user
+    user.travel_tickets = 0
+    user.last_bonus_day = time.strftime("%Y-%m-%d", time.localtime(pond.clock()))
+    pond.handle("u1", "小明", "签到")
+
+    assert user.travel_tickets == 1
+    assert pond.cfg.sign.ticket_cap == 1
 
 
 def test_feed_basic():
@@ -98,7 +501,7 @@ def test_feed_basic():
     r = pond.handle("u1", "小明", "投喂")
     assert r.ok
     labels = [button.label for button in r.buttons]
-    assert "投喂" not in labels
+    assert "养鱼 投喂" in {button.command for button in r.buttons}
     assert any(label.endswith("更多") for label in labels)
     assert any(label.endswith("小游戏") for label in labels)
     assert r.deltas["饱腹"] == pytest.approx(22.0)
@@ -112,16 +515,16 @@ def test_feed_basic():
     assert r3.ok
 
 
-def test_sign_result_hides_completed_action_but_keeps_navigation():
+def test_sign_result_keeps_completed_action_visible_to_other_group_members():
     pond, _ = make_pond()
     result = pond.handle("u1", "小明", "签到")
     labels = [button.label for button in result.buttons]
-    assert "签到" not in labels
+    assert "📅 签到" in labels
     assert any(label.endswith("更多") for label in labels)
     assert any(label.endswith("小游戏") for label in labels)
 
 
-def test_more_menu_folds_secondary_navigation_and_game_results_fold_daily_actions():
+def test_more_menu_folds_secondary_navigation_and_game_results_keep_daily_actions():
     pond, _ = make_pond()
     panel = pond.handle("u1", "小明", "养鱼")
     panel_commands = {button.command for button in panel.buttons}
@@ -139,8 +542,136 @@ def test_more_menu_folds_secondary_navigation_and_game_results_fold_daily_action
     assert "继续日常互动和小游戏" in " ".join(more.lines)
 
     game_commands = [button.command for button in pond._game_result_buttons()]
-    assert "养鱼 更多 日常" in game_commands
-    assert "养鱼 投喂" not in game_commands
+    assert "养鱼 更多 日常" not in game_commands
+    assert "养鱼 投喂" in game_commands
+
+
+def test_game_result_menu_keeps_basic_group_actions_and_explains_other_choices():
+    pond, _ = make_pond()
+    pond.state.users["u1"] = UserInfo(
+        display_name="小明", nick_set=True,
+        last_bonus_day=time.strftime("%Y-%m-%d", time.localtime(pond.clock())),
+    )
+    pond.state.minigames_unlocked = True
+
+    result = pond.handle("u1", "小明", "玩耍")
+    result = pond.handle("u1", "小明", "玩耍", "1")
+    commands = {button.command for button in result.buttons}
+    text = " ".join(result.lines)
+
+    assert {"养鱼 投喂", "养鱼 逗鱼", "养鱼 净水", "养鱼 小游戏", "养鱼 更多"} <= commands
+    assert "刚才陪我玩了套圈" in text
+    assert "我还可以" in text
+
+
+def test_completed_adventure_menu_keeps_care_and_game_entry_buttons():
+    pond, _ = make_pond()
+    pond.state.users["u1"] = UserInfo(
+        display_name="小明", nick_set=True,
+        last_bonus_day=time.strftime("%Y-%m-%d", time.localtime(pond.clock())),
+    )
+    pond.handle("u1", "小明", "小游戏")
+    pond.handle("u1", "小明", "奇遇")
+    token = pond.state.pending_adventure["button_token"]
+
+    result = pond.handle("u1", "小明", "奇遇", f"绕行@{token}")
+    commands = {button.command for button in result.buttons}
+
+    assert {"养鱼 投喂", "养鱼 逗鱼", "养鱼 净水", "养鱼 小游戏", "养鱼 更多"} <= commands
+    assert any("还可以" in line for line in result.lines)
+
+
+@pytest.mark.parametrize("command,arg", [("运动会", "助威"), ("建设", "水草角")])
+def test_special_activity_results_keep_group_care_buttons(command, arg):
+    pond, _ = make_pond()
+    pond.state.users["u1"] = UserInfo(display_name="小明", nick_set=True, materials=1)
+
+    result = pond.handle("u1", "小明", command, arg)
+
+    assert result.ok
+    commands = [button.command for button in result.buttons]
+    assert {"养鱼 投喂", "养鱼 逗鱼", "养鱼 净水", "养鱼 签到", "养鱼 小游戏"} <= set(commands)
+    assert len(commands) == len(set(commands))
+    assert len(commands) <= 15
+
+
+def test_completion_prompt_suggests_unfinished_actions_with_available_resources():
+    pond, clock = make_pond()
+    user = UserInfo(display_name="小明", nick_set=True, rice=0)
+    pond.state.users["u1"] = user
+    user.last_bonus_day = time.strftime("%Y-%m-%d", time.localtime(clock()))
+    user.cooldowns["clean"] = clock()
+
+    result = pond.handle("u1", "小明", "逗鱼")
+
+    prompt = result.lines[-1]
+    assert "签到" in prompt and "钓钓鱼" in prompt and "小游戏" in prompt
+    assert "再陪我吃一口" not in prompt and "给我加点餐" not in prompt
+    assert "帮我收拾下鱼塘" not in prompt
+
+
+def test_missing_resources_menus_do_not_repeat_shared_actions():
+    pond, _ = make_pond()
+    pond.state.users["u1"] = UserInfo(display_name="小明", nick_set=True, rice=0)
+
+    for command in ("投喂", "游历"):
+        result = pond.handle("u1", "小明", command)
+        commands = [button.command for button in result.buttons]
+        assert not result.ok
+        assert len(commands) == len(set(commands))
+        assert "养鱼 签到" in commands
+
+
+def test_more_menu_updates_fish_clock_and_keeps_archive_links_after_end():
+    pond, clock = make_pond(
+        start_satiety=10,
+        decay_satiety=1,
+        decay_mood=0,
+        decay_clean=0,
+        hunger_zero_grace_hours=5,
+    )
+    clock.advance_hours(20)
+
+    result = pond.handle("u1", "小明", "更多")
+
+    assert pond.state.status == "ended"
+    assert result.title == "鱼塘往事"
+    assert result.ok
+    commands = {button.command for button in result.buttons}
+    assert {"养鱼 排行", "养鱼 档案", "养鱼 纪念册"}.issubset(commands)
+    assert "养鱼 更多" not in commands
+
+
+def test_rescue_old_button_cannot_join_a_new_incident():
+    pond, clock = make_pond()
+    pond.state.pending_rescue = {
+        "kind": "泡泡", "text": "旧救援", "need": 3, "got": {},
+        "started_at": clock(), "token": "old-event", "expires": clock() + 600,
+    }
+    old_token = pond.state.pending_rescue["token"]
+    pond.state.pending_rescue = {
+        "kind": "陶罐", "text": "新救援", "need": 3, "got": {},
+        "started_at": clock(), "token": "new-event", "expires": clock() + 1200,
+    }
+
+    result = pond.handle("u2", "小红", "救援", f"参与@{old_token}")
+
+    assert not result.ok
+    assert not pond.state.pending_rescue["got"]
+
+
+def test_read_only_actions_do_not_count_toward_active_care_population():
+    pond, clock = make_pond()
+    pond.state.users["u1"] = UserInfo(display_name="投喂者", last_care_at=clock())
+    pond.state.users["u2"] = UserInfo(display_name="访客一")
+    pond.state.users["u3"] = UserInfo(display_name="访客二")
+    pond.handle("u2", "访客一", "称重")
+    pond.handle("u3", "访客二", "钓鱼")
+
+    quest = pond._ensure_weekly("u4")
+
+    assert quest["people"] == 2
+    assert pond.state.users["u2"].last_care_at is None
 
 
 def test_diary_waits_for_rescue_and_stays_hidden_from_all_entry_points():
@@ -156,14 +687,14 @@ def test_diary_waits_for_rescue_and_stays_hidden_from_all_entry_points():
 
     first = pond.handle("u1", "小明", "救援")
     assert first.title == "求援中"
-    assert not any(button.command == "养鱼 日记" for button in first.buttons)
+    assert not any(button.command.startswith("养鱼 日记") for button in first.buttons)
 
     more = pond.handle("u1", "小明", "更多")
-    assert not any(button.command == "养鱼 日记" for button in more.buttons)
+    assert not any(button.command.startswith("养鱼 日记") for button in more.buttons)
 
     diary = pond.handle("u1", "小明", "日记")
     assert diary.title == "先解救大肥鱼"
-    assert not any(button.command == "养鱼 日记" for button in diary.buttons)
+    assert not any(button.command.startswith("养鱼 日记") for button in diary.buttons)
 
     finished = pond.handle("u2", "小红", "救援")
     assert finished.title == "救援成功"
@@ -177,13 +708,11 @@ def test_adventure_result_keeps_only_the_rescue_action_when_rescue_starts():
     pond.handle("u1", "小明", "奇遇")
     game = pond.state.pending_adventure
 
-    result = pond.handle(
-        "u1", "小明", "奇遇", f"帮忙@{game['token']}"
-    )
+    result = pond.handle("u1", "小明", "奇遇", f"帮忙@{game['button_token']}")
 
     assert result.title == "奇遇归来"
     assert pond.state.pending_rescue is not None
-    assert [button.command for button in result.buttons] == ["养鱼 救援"]
+    assert result.buttons[0].command.startswith("养鱼 救援 @")
 
 
 def test_pending_rescue_button_remains_available_for_group_relay():
@@ -197,11 +726,11 @@ def test_pending_rescue_button_remains_available_for_group_relay():
     }
 
     joined = pond.handle("u1", "小明", "救援")
-    assert [button.command for button in joined.buttons] == ["养鱼 救援"]
+    assert joined.buttons[0].command.startswith("养鱼 救援 @")
 
     more = pond.handle("u2", "小红", "更多")
     assert more.title == "先解救大肥鱼"
-    assert [button.command for button in more.buttons] == ["养鱼 救援"]
+    assert more.buttons[0].command.startswith("养鱼 救援 @")
 
 
 def test_active_rescue_locks_all_other_gameplay_until_resolved():
@@ -218,10 +747,10 @@ def test_active_rescue_locks_all_other_gameplay_until_resolved():
         result = pond.handle("u1", "小明", command)
         assert not result.ok
         assert result.title == "先解救大肥鱼"
-        assert [button.command for button in result.buttons] == ["养鱼 救援"]
+        assert result.buttons[0].command.startswith("养鱼 救援 @")
 
     panel = pond.handle("u2", "小红", "养鱼")
-    assert [button.command for button in panel.buttons] == ["养鱼 救援"]
+    assert panel.buttons[0].command.startswith("养鱼 救援 @")
     assert pond.state.pending_play is None
 
     pond.handle("u1", "小明", "救援")
@@ -229,6 +758,18 @@ def test_active_rescue_locks_all_other_gameplay_until_resolved():
     assert finished.title == "救援成功"
     assert pond.state.pending_rescue is None
     assert pond.handle("u1", "小明", "更多").title == "更多功能"
+
+
+def test_rescue_command_without_active_incident_does_not_unlock_diary():
+    pond, _ = make_pond()
+    pond.handle("u1", "小明", "投喂")
+
+    result = pond.handle("u1", "小明", "救援")
+
+    assert result.title == "没有求援"
+    assert result.ok is False
+    assert not any(button.command == "养鱼 日记" for button in result.buttons)
+    assert pond.state.daily_diary["counts"] == {"投喂": 1}
 
 
 def test_rescue_incidents_include_five_new_scenarios_and_limit_helpers_to_two_or_three():
@@ -299,7 +840,8 @@ def test_travel_diary_unlocks_only_after_the_full_trip_returns():
     pond.state.pending_travel["steps"] = 3
 
     for step in range(3):
-        result = pond.handle("u1", "小明", "游历", "1")
+        token = pond.state.pending_travel["button_token"]
+        result = pond.handle("u1", "小明", "游历", f"1@{token}")
         if step < 2:
             assert pond.state.pending_travel is not None
             assert not any(button.command == "养鱼 日记" for button in result.buttons)
@@ -345,13 +887,14 @@ def test_adventure_diary_unlocks_after_explore_branch_ends():
     pond, _ = make_pond()
     opened = pond.handle("u1", "小明", "奇遇")
     assert not any(button.command == "养鱼 日记" for button in opened.buttons)
-    token = pond.state.pending_adventure["token"]
+    token = pond.state.pending_adventure["button_token"]
 
     explored = pond.handle("u1", "小明", "奇遇", f"探索@{token}")
     assert pond.state.pending_adventure is not None
     assert not any(button.command == "养鱼 日记" for button in explored.buttons)
 
-    returned = pond.handle("u1", "小明", "奇遇", f"返回@{token}")
+    current_token = pond.state.pending_adventure["button_token"]
+    returned = pond.handle("u1", "小明", "奇遇", f"返回@{current_token}")
     assert pond.state.pending_adventure is None
     assert any(button.command == "养鱼 日记" for button in returned.buttons)
 
@@ -446,15 +989,173 @@ def test_token_companion_has_scene_and_outcome_specific_copy(outcome, pick, clea
     assert result.deltas["Token"] == -1
 
 
-def test_travel_buttons_do_not_expose_internal_token():
+def test_travel_buttons_carry_private_turn_tokens_for_adapter_routing():
     pond, _ = make_pond()
-    card = pond._travel_card(
-        {"step": 0, "steps": 3, "token": "1795253606138"}
-    )
+    card = pond._travel_card({"step": 0, "steps": 3, "button_token": "trip-token"})
     assert [button.command for button in card.buttons] == [
-        "养鱼 游历 1",
-        "养鱼 游历 2",
+        "养鱼 游历 1@trip-token",
+        "养鱼 游历 2@trip-token",
     ]
+
+
+def test_installed_save_keeps_banked_travel_tickets_after_cap_changes():
+    pond, _ = make_pond()
+    pond.state.users["u1"] = UserInfo(
+        display_name="小明", travel_tickets=3, nick_set=True, liangdi_seen=True,
+        last_sign_day="2026-12-02",
+    )
+    pond.state.status = "ended"
+    pond.handle("u1", "小明", "再养一条")
+    pond.handle("u1", "小明", "签到")
+
+    assert pond.state.users["u1"].travel_tickets == 3
+
+
+def test_travel_uses_a_stable_button_token_during_a_stage_and_rotates_after_pick():
+    pond, clock = make_pond()
+    pond.state.users["u1"] = UserInfo(
+        display_name="小明", nick_set=True, travel_tickets=1, liangdi_seen=True,
+        last_bonus_day=time.strftime("%Y-%m-%d", time.localtime(clock())),
+    )
+    pond.state.minigames_unlocked = True
+
+    pond.handle("u1", "小明", "游历")
+    first = pond.state.pending_travel["button_token"]
+    pond.state.pending_travel["step"] = 1
+    resumed = pond.handle("u1", "小明", "游历")
+    assert all(f"@{first}" in button.command for button in resumed.buttons)
+
+    pond.handle("u1", "小明", "游历", f"1@{first}")
+    assert pond.state.pending_travel is not None
+    assert pond.state.pending_travel["button_token"] != first
+
+
+def test_friend_currency_is_capped_across_route_and_friend_rewards():
+    pond, clock = make_pond()
+    pond.state.users["u1"] = UserInfo(display_name="小明", nick_set=True, rice=0, tokens=0)
+    pond.state.users["u1"].last_bonus_day = time.strftime("%Y-%m-%d", time.localtime(clock()))
+    pond.state.pending_travel = {
+        "uid": "u1", "name": "小明", "steps": 2, "step": 0,
+        "earned_rice": 1, "earned_tokens": 0, "friend_encountered": False,
+        "keepsakes": [], "rewards_staged": True, "button_token": "trip",
+        "expires": clock() + 1800,
+    }
+
+    class FriendRng:
+        @staticmethod
+        def random():
+            return 0
+
+        @staticmethod
+        def randrange(stop):
+            return 1 if stop > 1 else 0
+
+    pond.rng = FriendRng()
+    pond.state.pending_travel["friend_encountered"] = False
+    pond.handle("u1", "小明", "游历", "2@trip")
+    assert pond.state.pending_travel["earned_rice"] == 1
+    assert pond.state.pending_travel["earned_tokens"] <= 1
+    assert pond.state.users["u1"].rice == 0 and pond.state.users["u1"].tokens == 0
+
+    token = pond.state.pending_travel["button_token"]
+    pond.handle("u1", "小明", "游历", f"2@{token}")
+    assert pond.state.users["u1"].rice == 1
+    assert pond.state.users["u1"].tokens <= 1
+
+
+def test_legacy_travel_reports_only_the_rewards_paid_on_the_final_leg():
+    pond, clock = make_pond()
+    pond.state.users["u1"] = UserInfo(display_name="小明", rice=1, tokens=0)
+    pond.state.pending_travel = {
+        "uid": "u1", "name": "小明", "steps": 2, "step": 1,
+        "earned_rice": 1, "earned_tokens": 0, "button_token": "legacy-trip",
+        "expires": clock() + 1800,
+    }
+
+    class NoEncounterRng:
+        @staticmethod
+        def random():
+            return 0.99
+
+    pond.rng = NoEncounterRng()
+
+    result = pond.handle("u1", "小明", "游历", "2@legacy-trip")
+
+    assert result.title == "平安返塘"
+    assert result.deltas == {"白饭": 0, "Token": 1}
+    assert pond.state.users["u1"].rice == 1
+    assert pond.state.users["u1"].tokens == 1
+    assert not any("道别" in line or "现在一起交给你" in line for line in result.lines)
+
+
+def test_legacy_travel_includes_final_friend_rewards_in_deltas():
+    pond, clock = make_pond()
+    user = UserInfo(
+        display_name="小明", rice=0, tokens=0,
+        last_bonus_day=time.strftime("%Y-%m-%d", time.localtime(clock())),
+    )
+    pond.state.users["u1"] = user
+    pond.state.pending_travel = {
+        "uid": "u1", "name": "小明", "steps": 1, "step": 0,
+        "earned_rice": 0, "earned_tokens": 0, "button_token": "legacy-trip",
+        "expires": clock() + 1800,
+    }
+
+    class FriendRng:
+        @staticmethod
+        def random():
+            return 0.0
+
+        @staticmethod
+        def randrange(stop):
+            return 0
+
+    pond.rng = FriendRng()
+    result = pond.handle("u1", "小明", "游历", "2@legacy-trip")
+
+    assert result.title == "平安返塘"
+    assert result.deltas == {"白饭": user.rice, "Token": user.tokens}
+    assert user.rice == 2 and user.tokens == 1
+
+
+def test_legacy_pending_shell_game_gets_a_token_before_rendering_buttons():
+    pond, _ = make_pond()
+    pond.state.pending_play = {
+        "hidden": 1, "opened_by": "u1", "opened_by_name": "小明", "opened_at": pond.clock(),
+    }
+
+    result = pond.handle("u1", "小明", "玩耍")
+
+    token = pond.state.pending_play["token"]
+    assert token
+    assert all(f"@{token}" in button.command for button in result.buttons[:3])
+
+
+def test_stale_shell_round_button_cannot_resolve_the_next_round():
+    pond, clock = make_pond()
+    pond.handle("u1", "小明", "玩耍")
+    first_token = pond.state.pending_play["token"]
+    pond.handle("u1", "小明", "玩耍", f"1@{first_token}")
+    clock.advance(60 * 60 + 1)
+    pond.handle("u1", "小明", "玩耍")
+    next_game = pond.state.pending_play.copy()
+    energy = pond.state.fish.energy
+
+    stale = pond.handle("u1", "小明", "玩耍", f"1@{first_token}")
+
+    assert not stale.ok
+    assert pond.state.pending_play == next_game
+    assert pond.state.fish.energy == energy
+
+
+def test_successful_shell_game_result_is_recorded_as_diary_highlight():
+    pond, _ = make_pond()
+    pond.handle("u1", "小明", "玩耍")
+    pond.state.pending_play["hidden"] = 0
+
+    pond.handle("u1", "小明", "玩耍", "1")
+
+    assert any("套中目标" in line for line in pond.state.daily_diary["highlights"])
 
 
 def test_pet_clean_snack():
