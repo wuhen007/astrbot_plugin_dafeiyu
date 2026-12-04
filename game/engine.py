@@ -608,6 +608,7 @@ class Pond:
         exclude: Optional[str] = None,
         include_minigames: bool = True,
     ) -> List[Button]:
+        user = self.state.users.get(uid) if uid else None
         buttons = [
             Button("🍚 投喂", "养鱼 投喂"),
             Button("🍙 加餐", "养鱼 加餐"),
@@ -622,8 +623,12 @@ class Pond:
             buttons.extend([
                 Button("🎯 玩耍", "养鱼 玩耍"),
                 Button("🎮 Token陪玩", "养鱼 Token陪玩"),
-                Button("🧭 游历", "养鱼 游历"),
             ])
+        if include_minigames and any(
+            candidate.travel_tickets > 0
+            for candidate in ([user] if user else self.state.users.values())
+        ):
+            buttons.append(Button("🧭 游历", "养鱼 游历"))
 
         if exclude:
             buttons = [button for button in buttons if button.command != f"养鱼 {exclude}"]

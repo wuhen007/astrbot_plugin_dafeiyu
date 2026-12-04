@@ -524,6 +524,16 @@ def test_sign_result_keeps_completed_action_visible_to_other_group_members():
     assert any(label.endswith("小游戏") for label in labels)
 
 
+def test_sign_result_shows_travel_button_before_minigames_are_unlocked():
+    pond, _ = make_pond()
+    pond.state.minigames_unlocked = False
+
+    result = pond.handle("u1", "小明", "签到")
+
+    assert pond.state.users["u1"].travel_tickets == 1
+    assert "养鱼 游历" in {button.command for button in result.buttons}
+
+
 def test_more_menu_folds_secondary_navigation_and_game_results_keep_daily_actions():
     pond, _ = make_pond()
     panel = pond.handle("u1", "小明", "养鱼")
