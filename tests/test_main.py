@@ -387,6 +387,27 @@ def test_minigame_text_commands_require_opening_the_game_hub(plugin):
     assert _saved_state(tmp)["pending_guess"]
 
 
+def test_travel_button_on_sign_result_works_before_opening_the_game_hub(plugin):
+    main, p, tmp = plugin
+    signed = _run(_gather(p.cmd_yangyu(FakeEvent(message_str="/签到"))))[-1]
+    travel = next(
+        button
+        for row in _rows(signed, main)
+        for button in row.buttons
+        if button.action.data["act"] == "游历"
+    )
+    inter = types.SimpleNamespace(action_id=travel.id, data=travel.action.data)
+
+    results = _run(_gather(p.on_button(FakeEvent(interaction=inter))))
+
+    texts = _texts(results[-1])
+    assert any("带着大肥鱼出发了" in text for text in texts)
+    assert not any("先打开小游戏" in text for text in texts)
+    assert len(_rows(results[-1], main)[0].buttons) == 2  # 两条路线
+    assert _saved_state(tmp)["pending_travel"]["uid"] == "u1"
+    assert _saved_state(tmp)["minigames_unlocked"] is False
+
+
 def test_button_foreign_ignored(plugin):
     main, p, tmp = plugin
     inter = types.SimpleNamespace(action_id="other:do", data={"act": "x"})
@@ -411,7 +432,7 @@ def test_button_rows_layout(plugin):
     assert rows[0].action_timeout == 86400
 
 
-def test_travel_and_adventure_choices_use_private_callback_payloads(plugin):
+def test_stateful_choices_fill_the_input_box_like_other_buttons(plugin):
     main, p, _ = plugin
     from game.engine import ActionResult, Button
 
@@ -419,31 +440,28 @@ def test_travel_and_adventure_choices_use_private_callback_payloads(plugin):
         title="stateful choices",
         lines=[],
         buttons=[
-            Button("路线一", "养鱼 游历 1@trip-secret"),
-            Button("路线二", "养鱼 奇遇 探索@story-secret"),
+            Button("沿着水草走", "养鱼 游历 沿着水草走"),
+            Button("探索", "养鱼 奇遇 探索"),
             Button("📚 更多", "养鱼 更多"),
         ],
     )
     rows = p._build_rows(result)
     keyboard = main._build_keyboard_locally(rows)
     buttons = [button for row in keyboard["content"]["rows"] for button in row["buttons"]]
+    actions = [button["action"] for button in buttons]
     visible_commands = " ".join(row.fallback_text or "" for row in rows)
 
-    assert buttons[0]["action"]["type"] == 1
-    assert buttons[0]["id"].startswith("dfy:")
-    assert buttons[0]["action"]["data"].startswith("dfycb:游历:1@")
-    assert "trip-secret" not in buttons[0]["render_data"]["label"]
-    assert buttons[0]["action"]["data"].endswith("1@trip-secret")
-    assert buttons[1]["action"]["type"] == 1
-    assert buttons[1]["action"]["data"].endswith("探索@story-secret")
-    assert buttons[2]["action"]["type"] == 2
-    assert buttons[2]["action"]["data"] == "/养鱼 更多"
-    assert "/养鱼 游历 1" in visible_commands
-    assert "/养鱼 奇遇 探索" in visible_commands
-    assert "trip-secret" not in visible_commands
-    assert "story-secret" not in visible_commands
-    assert "unsupport_tips" not in buttons[0]["action"]
-    assert "unsupport_tips" not in buttons[1]["action"]
+    assert [action["type"] for action in actions] == [2, 2, 2]
+    assert [action["data"] for action in actions] == [
+        "/养鱼 游历 沿着水草走", "/养鱼 奇遇 探索", "/养鱼 更多",
+    ]
+    assert all(action["enter"] is True for action in actions)
+    assert all(action["unsupport_tips"] == f"请直接发送：{action['data']}" for action in actions)
+    # 不再构建静默回调按钮
+    assert all(button["id"].startswith("dfy:") for button in buttons)
+    assert not any(button["id"].startswith("dfy:cb:") for button in buttons)
+    assert "沿着水草走：/养鱼 游历 沿着水草走" in visible_commands
+    assert "探索：/养鱼 奇遇 探索" in visible_commands
 
 
 @pytest.mark.parametrize("registered", [False, True])
@@ -476,6 +494,94 @@ def test_stateful_button_callback_routes_trip_choice_without_exposing_token(plug
 
     assert commands == [("游历", "2@trip-secret")]
     assert results
+
+
+def test_travel_route_buttons_fill_route_names_and_advance_the_trip(plugin):
+    main, p, tmp = plugin
+    p._get_pond(FakeEvent()).state.users["u1"] = UserInfo(
+        display_name="小明", nick_set=True, travel_tickets=1, liangdi_seen=True
+    )
+
+    opened = _run(_gather(p.cmd_yangyu(FakeEvent(message_str="/游历"))))[-1]
+    keyboard = main._build_keyboard_locally(_rows(opened, main))
+    actions = [
+        button["action"] for row in keyboard["content"]["rows"] for button in row["buttons"]
+    ]
+
+    # 客户端点按钮后填进输入框的文字
+    assert [(action["type"], action["data"]) for action in actions] == [
+        (2, "/养鱼 游历 沿着水草走"),
+        (2, "/养鱼 游历 追着泡泡走"),
+    ]
+    stepped = _run(_gather(p.cmd_yangyu(FakeEvent(message_str=actions[0]["data"]))))
+    assert any("岔路口·沿着水草走" in text for text in _texts(stepped[-1]))
+    assert _saved_state(tmp)["pending_travel"]["step"] == 1
+
+
+def test_rescue_button_fills_a_plain_command_without_the_event_token(plugin):
+    main, p, tmp = plugin
+    p._get_pond(FakeEvent()).state.pending_rescue = {
+        "kind": "水草", "text": "大肥鱼被水草缠住了", "need": 2, "got": {},
+        "started_at": time.time(), "token": "57c8400dcf411f7b2",
+        "expires": time.time() + 600,
+    }
+
+    blocked = _run(_gather(p.cmd_yangyu(FakeEvent(message_str="/养鱼 投喂"))))[-1]
+    keyboard = main._build_keyboard_locally(_rows(blocked, main))
+    actions = [
+        button["action"] for row in keyboard["content"]["rows"] for button in row["buttons"]
+    ]
+
+    assert [(action["type"], action["data"]) for action in actions] == [(2, "/养鱼 救援")]
+    assert "57c8400dcf411f7b2" not in json.dumps(keyboard, ensure_ascii=False)
+
+    joined = _run(_gather(p.cmd_yangyu(FakeEvent(message_str=actions[0]["data"]))))
+    assert any("求援中" in text for text in _texts(joined[-1]))
+    assert "u1" in _saved_state(tmp)["pending_rescue"]["got"]
+
+
+def test_game_buttons_fill_plain_commands_without_tags(plugin):
+    main, p, _ = plugin
+    _open_minigames(p)
+
+    def card(session, *commands):
+        pond = p._get_pond(FakeEvent(session=session))
+        pond.state.users["u1"] = UserInfo(
+            display_name="小明", nick_set=True, travel_tickets=1, tokens=1, liangdi_seen=True
+        )
+        for command in commands:
+            result = pond.handle("u1", "小明", *command.split())
+        return result
+
+    cards = [
+        card("t:play", "小游戏", "玩耍"),
+        card("t:play", "小游戏", "玩耍"),
+        card("t:tokenplay", "小游戏", "Token陪玩"),
+        card("t:guess", "小游戏", "猜鱼"),
+        card("t:treasure", "小游戏", "寻宝"),
+        card("t:treasure", "小游戏", "寻宝", "寻宝 探路"),
+        card("t:sports", "小游戏", "运动会"),
+        card("t:sports", "小游戏", "运动会", "运动会 冲刺"),
+        card("t:travel", "小游戏", "游历"),
+        card("t:adventure", "小游戏", "奇遇"),
+        card("t:adventure", "小游戏", "奇遇", "奇遇 探索"),
+    ]
+
+    filled = []
+    for result in cards:
+        keyboard = main._build_keyboard_locally(p._build_rows(result))
+        actions = [
+            button["action"]
+            for row in keyboard["content"]["rows"]
+            for button in row["buttons"]
+        ]
+        assert actions and all(action["type"] == 2 for action in actions)
+        filled += [action["data"] for action in actions]
+
+    assert [data for data in filled if "@" in data] == []
+    assert {
+        "/养鱼 玩耍 1", "/养鱼 猜鱼 5", "/养鱼 寻宝 探路", "/养鱼 运动会 冲刺 稳健",
+    } <= set(filled)
 
 
 def test_games_and_more_menus_fit_three_columns(plugin):
@@ -872,7 +978,7 @@ def test_metadata_is_single_version_source_and_contains_market_fields(plugin):
     main, p, tmp = plugin
     text = (main.PLUGIN_DIR / "metadata.yaml").read_text(encoding="utf-8")
     assert f'version: "{main._PLUGIN_VERSION}"' in text
-    assert main._PLUGIN_VERSION == "2.4.1"
+    assert main._PLUGIN_VERSION == "2.4.2"
     assert "display_name:" in text and "support_platforms:" in text
     assert "  - aiocqhttp" in text
 
@@ -1112,16 +1218,13 @@ def test_adventure_button_roundtrip(plugin):
     main, p, tmp = plugin
     _open_minigames(p)
     results = _run(_gather(p.cmd_yangyu(FakeEvent(message_str="/奇遇"))))
-    button = _rows(results[-1], main)[0].buttons[0]
-    data = button.action.data
-    assert data["cmd"] == "/养鱼 奇遇 帮忙"
-    assert "@" not in data["cmd"]
-    callback_data = (
-        main._build_keyboard_locally(_rows(results[-1], main))
-        ["content"]["rows"][0]["buttons"][0]["action"]["data"]
-    )
-    inter = types.SimpleNamespace(action_id=button.id, data=callback_data)
-    results = _run(_gather(p.on_button(FakeEvent(interaction=inter))))
+    keyboard = main._build_keyboard_locally(_rows(results[-1], main))
+    action = keyboard["content"]["rows"][0]["buttons"][0]["action"]
+
+    # 点按钮后客户端把指令填进输入框，用户发送后走文字指令
+    assert action["type"] == 2
+    assert action["data"] == "/养鱼 奇遇 帮忙"
+    results = _run(_gather(p.cmd_yangyu(FakeEvent(message_str=action["data"]))))
     assert any("奇遇归来" in text for text in _texts(results[-1]))
     assert _saved_state(tmp)["users"]["u1"]["keepsakes"]
 
@@ -1156,7 +1259,7 @@ def test_sports_strategy_button_roundtrip(plugin, prefix):
     _open_minigames(p)
     result = _run(_gather(p.cmd_yangyu(FakeEvent(message_str=prefix + "运动会 冲刺"))))
     button = _rows(result[-1], main)[0].buttons[2]
-    assert "爆发" in button.action.data["arg"]
+    assert button.action.data["arg"] == "冲刺 爆发"  # 补丁未生效时回调也带完整参数
     inter = types.SimpleNamespace(action_id=button.id, data=button.action.data)
     _run(_gather(p.on_button(FakeEvent(interaction=inter))))
     assert _saved_state(tmp)["users"]["u1"]["sports_badges"] == 1
@@ -1164,6 +1267,23 @@ def test_sports_strategy_button_roundtrip(plugin, prefix):
     assert _saved_state(tmp)["users"]["u1"]["sports_badges"] == 1
     result = _run(_gather(p.cmd_yangyu(FakeEvent(message_str=prefix + "性格"))))
     assert any("性格" in text for text in _texts(result[-1]))
+
+
+@pytest.mark.parametrize("prefix", ["", "/", "#", "/养鱼 "])
+def test_sports_strategy_button_fills_the_input_box(plugin, prefix):
+    main, p, tmp = plugin
+    _open_minigames(p)
+    results = _run(_gather(p.cmd_yangyu(FakeEvent(message_str=prefix + "运动会 冲刺"))))
+    keyboard = main._build_keyboard_locally(_rows(results[-1], main))
+    action = keyboard["content"]["rows"][0]["buttons"][2]["action"]
+
+    # 点按钮后客户端把指令填进输入框，用户发送后走文字指令
+    assert action["type"] == 2
+    assert action["data"] == "/养鱼 运动会 冲刺 爆发"
+    _run(_gather(p.cmd_yangyu(FakeEvent(message_str=prefix + "运动会 冲刺 爆发"))))
+    assert _saved_state(tmp)["users"]["u1"]["sports_badges"] == 1
+    _run(_gather(p.cmd_yangyu(FakeEvent(message_str=prefix + "运动会 冲刺 爆发"))))
+    assert _saved_state(tmp)["users"]["u1"]["sports_badges"] == 1
 
 
 @pytest.mark.parametrize("prefix", ["", "/", "#", "/养鱼 "])

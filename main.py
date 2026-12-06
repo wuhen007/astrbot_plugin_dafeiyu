@@ -194,7 +194,7 @@ def _default_data_dir() -> Path:
 
 
 def _build_keyboard_locally(rows_components) -> dict:
-    """本地构建 QQ 键盘，普通按钮发送指令，游历/奇遇以静默回调传递阶段标记。"""
+    """本地构建 QQ 键盘：按钮一律把指令填进输入框，不再构建静默回调按钮。"""
     style_cls = getattr(Button, "Style", None)
     style_map = {}
     if style_cls is not None:
@@ -210,11 +210,6 @@ def _build_keyboard_locally(rows_components) -> dict:
             data = getattr(btn.action, "data", None) or {}
             cmd = str(data.get("cmd") or "")
             label = str(btn.label)[:10]
-            callback_id = str(getattr(btn, "id", ""))
-            action_type = 1 if callback_id.startswith(_CALLBACK_PREFIX) else 2
-            callback_data = str(data.get("callback_data") or "")
-            if action_type == 1 and not callback_data:
-                callback_data = f"{_CALLBACK_DATA_PREFIX}{callback_id[len(_CALLBACK_PREFIX):]}"
             buttons.append(
                 {
                     "id": str(btn.id)[:64],
@@ -224,13 +219,11 @@ def _build_keyboard_locally(rows_components) -> dict:
                         "style": style_map.get(btn.style, 0),
                     },
                     "action": {
-                        "type": action_type,
+                        "type": 2,
                         "permission": {"type": 2},
-                        "data": callback_data if action_type == 1 else cmd,
-                        **({} if action_type == 1 else {
-                            "enter": True,
-                            "unsupport_tips": f"请直接发送：{cmd}",
-                        }),
+                        "data": cmd,
+                        "enter": True,
+                        "unsupport_tips": f"请直接发送：{cmd}",
                     },
                 }
             )
@@ -623,18 +616,10 @@ class DaFeiYuPlugin(Star):
                 rest = parts
             cmd = "/养鱼" + (" " + " ".join(rest) if rest else "")
             act = rest[0] if rest else "养鱼"
-            arg = rest[1] if len(rest) > 1 else None
+            arg = " ".join(rest[1:]) or None  # 参数可含空格，如「运动会 冲刺 稳健」
             label = str(b.label)[:_LABEL_MAX]
-            if act in {"游历", "奇遇"} and arg and "@" in arg:
-                choice, token = arg.split("@", 1)
-                ident = f"{_CALLBACK_PREFIX}{act}:{choice}@{token}"[:64]
-                callback_data = f"{_CALLBACK_DATA_PREFIX}{act}:{choice}@{token}"
-                items.append(
-                    (ident, label, {"cmd": f"/养鱼 {act} {choice}", "callback_data": callback_data})
-                )
-            else:
-                ident = f"{_BTN_PREFIX}{act}|{arg or ''}|{label}"[:64]
-                items.append((ident, label, {"cmd": cmd, "act": act, "arg": arg}))
+            ident = f"{_BTN_PREFIX}{act}|{arg or ''}|{label}"[:64]
+            items.append((ident, label, {"cmd": cmd, "act": act, "arg": arg}))
         rows = []
         # QQ 官方键盘最多 5 行；固定 3 列，较少使用的入口由“更多”按需展开。
         if items:
@@ -872,6 +857,7 @@ class DaFeiYuPlugin(Star):
                 pass
             data = getattr(inter, "data", None)
             act = arg = None
+            # 升级前发出的游历/奇遇卡片仍是静默回调，带阶段标记进来；新卡片都走文字指令。
             if aid.startswith((_CALLBACK_PREFIX, _CALLBACK_DATA_PREFIX)):
                 callback_data = data.get("callback_data") if isinstance(data, dict) else data
                 if isinstance(callback_data, str) and callback_data.startswith(_CALLBACK_DATA_PREFIX):

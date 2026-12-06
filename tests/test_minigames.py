@@ -5,6 +5,7 @@ from copy import deepcopy
 import pytest
 
 from game import GameConfig, JsonStore, Pond, PondState
+from game.state import UserInfo
 
 
 @pytest.fixture
@@ -44,7 +45,6 @@ def test_minigame_commands_wait_for_games_menu(pond):
         ("Token陪玩", None),
         ("猜鱼", None),
         ("寻宝", None),
-        ("游历", None),
         ("奇遇", None),
         ("运动会", None),
     ],
@@ -62,6 +62,43 @@ def test_locked_minigame_commands_do_not_change_pond(command, arg):
     assert not result.ok
     assert result.title == "先打开小游戏"
     assert locked.state.to_dict() == before
+
+
+def test_travel_does_not_wait_for_games_menu():
+    cfg = GameConfig(daily_bonus_snacks=0)
+    cfg.rescue.chance = 0
+    locked = Pond.create(
+        "games:travel", config=cfg, clock=lambda: 1_700_000_000, rng=random.Random(42)
+    )
+    locked.state.users["a"] = UserInfo(display_name="甲", nick_set=True, liangdi_seen=True)
+
+    no_ticket = locked.handle("a", "甲", "游历")
+    assert not no_ticket.ok
+    assert no_ticket.title == "还没有游历机会"
+
+    locked.state.users["a"].travel_tickets = 1
+    opened = locked.handle("a", "甲", "游历")
+
+    assert opened.ok and opened.title == "大肥鱼游历"
+    assert locked.state.minigames_unlocked is False
+
+
+def test_guess_and_treasure_buttons_offer_plain_commands(pond):
+    opened = pond.handle("a", "甲", "猜鱼")
+    assert [(button.label, button.command) for button in opened.buttons] == [
+        *[(str(n), f"养鱼 猜鱼 {n}") for n in range(1, 11)],
+        ("更多", "养鱼 更多"),
+    ]
+    pond.state.pending_guess["a"]["hidden"] = 10
+    narrowed = pond.handle("a", "甲", "猜鱼", "1")
+    assert [button.command for button in narrowed.buttons] == [
+        *[f"养鱼 猜鱼 {n}" for n in range(2, 11)], "养鱼 更多",
+    ]
+
+    treasure = pond.handle("a", "甲", "寻宝")
+    assert [button.command for button in treasure.buttons] == ["养鱼 寻宝 探路", "养鱼 更多"]
+    relayed = pond.handle("a", "甲", "寻宝", "探路")
+    assert [button.command for button in relayed.buttons] == ["养鱼 寻宝 搬石", "养鱼 更多"]
 
 
 def test_guess_independent_resume_and_single_reward(pond):

@@ -83,6 +83,48 @@ def test_sports_select_strategy_score_once_and_reload(pond):
     assert loaded.to_dict() == pond.state.to_dict()
 
 
+def test_sports_buttons_are_untagged(pond):
+    page = pond.handle("a", "甲", "运动会")
+    assert [(button.label, button.command) for button in page.buttons[:4]] == [
+        ("冲刺", "养鱼 运动会 冲刺"),
+        ("绕水草", "养鱼 运动会 绕水草"),
+        ("顶泡泡", "养鱼 运动会 顶泡泡"),
+        ("助威", "养鱼 运动会 助威"),
+    ]
+    menu = pond.handle("a", "甲", "运动会", "冲刺")
+    assert [(button.label, button.command) for button in menu.buttons] == [
+        ("稳健", "养鱼 运动会 冲刺 稳健"),
+        ("灵巧", "养鱼 运动会 冲刺 灵巧"),
+        ("爆发", "养鱼 运动会 冲刺 爆发"),
+    ]
+
+
+def test_sports_entry_needs_this_weeks_strategy_card(pond):
+    pond.state.fish.energy = 100
+    # 本周没打开过该项目的策略卡片：视为点了旧卡片
+    stale = pond.handle("a", "甲", "运动会", "冲刺 稳健")
+    assert not stale.ok and stale.title == "本周赛事已更新"
+    assert not pond.state.sports_week["entries"]
+
+    enter(pond, "a", strategy="稳健")
+    assert pond.state.users["a"].sports_badges == 1
+
+
+def test_legacy_week_tagged_sports_commands_still_check_the_week(pond):
+    pond.state.fish.energy = 100
+    pond.handle("a", "甲", "运动会")
+    week = pond.state.sports_week["week"]
+    assert pond.handle("a", "甲", "运动会", f"冲刺@{week}").title.endswith("选择训练策略")
+    assert pond.handle("a", "甲", "运动会", f"冲刺@爆发@{week}").ok
+    assert pond.state.users["a"].sports_badges == 1
+
+    pond.now[0] += 7 * 86400
+    pond.state.fish.last_tick = pond.now[0]
+    old = pond.handle("b", "乙", "运动会", f"绕水草@灵巧@{week}")
+    assert not old.ok and old.title == "本周赛事已更新"
+    assert not pond.state.sports_week["entries"]
+
+
 def test_sports_matching_strategy_and_bad_arguments(pond):
     assert not pond.handle("a", "甲", "运动会", "错误项目").ok
     week = pond.state.sports_week["week"]

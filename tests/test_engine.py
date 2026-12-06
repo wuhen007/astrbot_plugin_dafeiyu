@@ -534,6 +534,24 @@ def test_sign_result_shows_travel_button_before_minigames_are_unlocked():
     assert "养鱼 游历" in {button.command for button in result.buttons}
 
 
+def test_sign_result_travel_button_starts_trip_before_minigames_are_unlocked():
+    pond, _ = make_pond()
+    pond.state.minigames_unlocked = False
+    pond.handle("u1", "小明", "签到")
+    pond.state.users["u1"].liangdi_seen = True
+
+    opened = pond.handle("u1", "小明", "游历")
+    assert opened.ok and opened.title == "大肥鱼游历"
+    assert pond.state.pending_travel["uid"] == "u1"
+
+    card = opened
+    pond.state.pending_travel["steps"] = 2
+    for _ in range(2):
+        card = pond.handle("u1", "小明", "游历", card.buttons[0].label)
+    assert card.title == "平安返塘"
+    assert pond.state.minigames_unlocked is False
+
+
 def test_more_menu_folds_secondary_navigation_and_game_results_keep_daily_actions():
     pond, _ = make_pond()
     panel = pond.handle("u1", "小明", "养鱼")
@@ -722,7 +740,7 @@ def test_adventure_result_keeps_only_the_rescue_action_when_rescue_starts():
 
     assert result.title == "奇遇归来"
     assert pond.state.pending_rescue is not None
-    assert result.buttons[0].command.startswith("养鱼 救援 @")
+    assert result.buttons[0].command == "养鱼 救援"
 
 
 def test_pending_rescue_button_remains_available_for_group_relay():
@@ -736,11 +754,11 @@ def test_pending_rescue_button_remains_available_for_group_relay():
     }
 
     joined = pond.handle("u1", "小明", "救援")
-    assert joined.buttons[0].command.startswith("养鱼 救援 @")
+    assert joined.buttons[0].command == "养鱼 救援"
 
     more = pond.handle("u2", "小红", "更多")
     assert more.title == "先解救大肥鱼"
-    assert more.buttons[0].command.startswith("养鱼 救援 @")
+    assert more.buttons[0].command == "养鱼 救援"
 
 
 def test_active_rescue_locks_all_other_gameplay_until_resolved():
@@ -757,10 +775,10 @@ def test_active_rescue_locks_all_other_gameplay_until_resolved():
         result = pond.handle("u1", "小明", command)
         assert not result.ok
         assert result.title == "先解救大肥鱼"
-        assert result.buttons[0].command.startswith("养鱼 救援 @")
+        assert result.buttons[0].command == "养鱼 救援"
 
     panel = pond.handle("u2", "小红", "养鱼")
-    assert panel.buttons[0].command.startswith("养鱼 救援 @")
+    assert panel.buttons[0].command == "养鱼 救援"
     assert pond.state.pending_play is None
 
     pond.handle("u1", "小明", "救援")
@@ -999,13 +1017,42 @@ def test_token_companion_has_scene_and_outcome_specific_copy(outcome, pick, clea
     assert result.deltas["Token"] == -1
 
 
-def test_travel_buttons_carry_private_turn_tokens_for_adapter_routing():
+def test_travel_buttons_offer_route_names_instead_of_tagged_commands():
     pond, _ = make_pond()
-    card = pond._travel_card({"step": 0, "steps": 3, "button_token": "trip-token"})
-    assert [button.command for button in card.buttons] == [
-        "养鱼 游历 1@trip-token",
-        "养鱼 游历 2@trip-token",
+    card = pond._travel_card({"step": 1, "steps": 3})
+
+    assert [(button.label, button.command) for button in card.buttons] == [
+        ("翻开圆石", "养鱼 游历 翻开圆石"),
+        ("跟小虾打招呼", "养鱼 游历 跟小虾打招呼"),
     ]
+
+
+def test_adventure_buttons_offer_choices_and_reject_an_earlier_node():
+    pond, _ = make_pond()
+    opened = pond.handle("u1", "小明", "奇遇")
+    assert [(button.label, button.command) for button in opened.buttons] == [
+        ("帮忙", "养鱼 奇遇 帮忙"),
+        ("探索", "养鱼 奇遇 探索"),
+        ("绕行", "养鱼 奇遇 绕行"),
+        ("更多", "养鱼 更多"),
+    ]
+
+    deep = pond.handle("u1", "小明", "奇遇", opened.buttons[1].label)
+    assert deep.ok and pond.state.pending_adventure["node"] == "deep"
+    assert [button.command for button in deep.buttons[:2]] == [
+        "养鱼 奇遇 深入", "养鱼 奇遇 返回",
+    ]
+
+    # 起始节点的旧卡片：选项在深入节点无效，不扣活力
+    energy = pond.state.fish.energy
+    stale = pond.handle("u1", "小明", "奇遇", opened.buttons[0].label)
+    assert not stale.ok and stale.title.startswith("鱼塘奇遇")
+    assert pond.state.fish.energy == energy
+    assert pond.state.pending_adventure["node"] == "deep"
+
+    returned = pond.handle("u1", "小明", "奇遇", deep.buttons[1].label)
+    assert returned.title == "平安归来"
+    assert pond.state.pending_adventure is None
 
 
 def test_installed_save_keeps_banked_travel_tickets_after_cap_changes():
@@ -1021,23 +1068,41 @@ def test_installed_save_keeps_banked_travel_tickets_after_cap_changes():
     assert pond.state.users["u1"].travel_tickets == 3
 
 
-def test_travel_uses_a_stable_button_token_during_a_stage_and_rotates_after_pick():
-    pond, clock = make_pond()
+def test_travel_accepts_route_names_from_buttons_and_plain_numbers():
+    pond, _ = make_pond()
     pond.state.users["u1"] = UserInfo(
-        display_name="小明", nick_set=True, travel_tickets=1, liangdi_seen=True,
-        last_bonus_day=time.strftime("%Y-%m-%d", time.localtime(clock())),
+        display_name="小明", nick_set=True, travel_tickets=1, liangdi_seen=True
     )
-    pond.state.minigames_unlocked = True
 
-    pond.handle("u1", "小明", "游历")
-    first = pond.state.pending_travel["button_token"]
-    pond.state.pending_travel["step"] = 1
-    resumed = pond.handle("u1", "小明", "游历")
-    assert all(f"@{first}" in button.command for button in resumed.buttons)
+    opened = pond.handle("u1", "小明", "游历")
+    named = pond.handle("u1", "小明", "游历", opened.buttons[1].label)
+    assert named.ok and pond.state.pending_travel["step"] == 1
+    assert pond.state.pending_travel["earned_tokens"] == 1  # 右侧路线带回 Token
 
-    pond.handle("u1", "小明", "游历", f"1@{first}")
-    assert pond.state.pending_travel is not None
-    assert pond.state.pending_travel["button_token"] != first
+    numbered = pond.handle("u1", "小明", "游历", "1")
+    assert numbered.ok and pond.state.pending_travel["step"] == 2
+    assert pond.state.pending_travel["earned_rice"] == 1  # 左侧路线带回白饭
+
+
+def test_travel_rejects_route_buttons_from_an_earlier_leg():
+    pond, _ = make_pond()
+    pond.state.users["u1"] = UserInfo(
+        display_name="小明", nick_set=True, travel_tickets=1, liangdi_seen=True
+    )
+
+    opened = pond.handle("u1", "小明", "游历")
+    first_route = opened.buttons[0].label
+    legacy_pick = f"1@{pond.state.pending_travel['button_token']}"
+    stepped = pond.handle("u1", "小明", "游历", first_route)
+    assert stepped.ok and pond.state.pending_travel["step"] == 1
+
+    stale = pond.handle("u1", "小明", "游历", first_route)
+    assert not stale.ok
+    assert stale.title == "这趟旅程已更新"
+    # 旧版卡片以静默回调带阶段标记，换段后同样失效
+    legacy = pond.handle("u1", "小明", "游历", legacy_pick)
+    assert not legacy.ok and legacy.title == "这趟旅程已更新"
+    assert pond.state.pending_travel["step"] == 1
 
 
 def test_friend_currency_is_capped_across_route_and_friend_rewards():
@@ -1128,17 +1193,66 @@ def test_legacy_travel_includes_final_friend_rewards_in_deltas():
     assert user.rice == 2 and user.tokens == 1
 
 
-def test_legacy_pending_shell_game_gets_a_token_before_rendering_buttons():
+def test_shell_game_buttons_offer_plain_picks():
     pond, _ = make_pond()
-    pond.state.pending_play = {
-        "hidden": 1, "opened_by": "u1", "opened_by_name": "小明", "opened_at": pond.clock(),
+    opened = pond.handle("u1", "小明", "玩耍")
+    assert [(button.label, button.command) for button in opened.buttons] == [
+        ("泡泡①", "养鱼 玩耍 1"),
+        ("泡泡②", "养鱼 玩耍 2"),
+        ("泡泡③", "养鱼 玩耍 3"),
+        ("更多", "养鱼 更多"),
+    ]
+    resumed = pond.handle("u1", "小明", "玩耍")
+    assert [(button.label, button.command) for button in resumed.buttons] == [
+        ("泡泡①", "养鱼 玩耍 ①"),
+        ("泡泡②", "养鱼 玩耍 ②"),
+        ("泡泡③", "养鱼 玩耍 ③"),
+        ("更多", "养鱼 更多"),
+    ]
+
+    # 按按钮文字发送即可结算
+    hidden = pond.state.pending_play["hidden"] + 1
+    resolved = pond.handle("u1", "小明", "玩耍", str(hidden))
+    assert resolved.title == "套圈" and resolved.deltas["体重"] > 0
+
+
+def test_no_game_button_carries_a_tag():
+    def fresh():
+        pond, _ = make_pond()
+        pond.state.users["u1"] = UserInfo(
+            display_name="小明", nick_set=True, travel_tickets=1, tokens=1, liangdi_seen=True
+        )
+        return pond
+
+    cards = []
+    pond = fresh()
+    cards += [pond.handle("u1", "小明", "玩耍"), pond.handle("u1", "小明", "玩耍")]
+    cards.append(fresh().handle("u1", "小明", "Token陪玩"))
+    pond = fresh()
+    cards.append(pond.handle("u1", "小明", "猜鱼"))
+    pond.state.pending_guess["u1"]["hidden"] = 10
+    cards.append(pond.handle("u1", "小明", "猜鱼", "1"))
+    pond = fresh()
+    cards += [
+        pond.handle("u1", "小明", "寻宝"),
+        pond.handle("u1", "小明", "寻宝", "探路"),
+    ]
+    pond = fresh()
+    cards += [pond.handle("u1", "小明", "运动会"), pond.handle("u1", "小明", "运动会", "冲刺")]
+    cards.append(fresh().handle("u1", "小明", "游历"))
+    pond = fresh()
+    cards += [pond.handle("u1", "小明", "奇遇"), pond.handle("u1", "小明", "奇遇", "探索")]
+    pond = fresh()
+    pond.state.pending_rescue = {
+        "kind": "水草", "text": "大肥鱼被水草缠住了", "need": 2, "got": {},
+        "expires": pond.clock() + 600,
     }
+    cards.append(pond.handle("u1", "小明", "投喂"))
 
-    result = pond.handle("u1", "小明", "玩耍")
+    tagged = [button.command for card in cards for button in card.buttons if "@" in button.command]
 
-    token = pond.state.pending_play["token"]
-    assert token
-    assert all(f"@{token}" in button.command for button in result.buttons[:3])
+    assert all(card.buttons for card in cards)
+    assert tagged == []
 
 
 def test_stale_shell_round_button_cannot_resolve_the_next_round():

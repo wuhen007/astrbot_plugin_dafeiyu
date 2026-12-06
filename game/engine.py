@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import random
+import re
 import secrets
 import time
 from copy import deepcopy
@@ -91,7 +92,8 @@ _DIARY_EVENT_MARKERS = (
     "遇见老朋友", "梁帝", "找到宝藏", "发现宝藏", "猜中了", "套圈成功", "套中目标",
     "精准命中", "泡泡应声而破", "战利品", "旅行纪念",
 )
-_MINIGAME_HANDLERS = {"play", "play_token", "guess", "treasure", "travel", "adventure", "sports"}
+# 游历机会来自签到、按钮也随签到出现，不要求先打开「小游戏」入口。
+_MINIGAME_HANDLERS = {"play", "play_token", "guess", "treasure", "adventure", "sports"}
 _RESCUE_ALLOWED_HANDLERS = {"rescue", "panel", "help", "nickname"}
 
 HELP_LINES = (
@@ -217,8 +219,6 @@ class Pond:
     ) -> ActionResult:
         handler_key = COMMANDS.get((command or "").strip())
         pending_rescue = self._active_rescue()
-        if pending_rescue:
-            pending_rescue.setdefault("token", secrets.token_hex(8))
         if pending_rescue and handler_key not in _RESCUE_ALLOWED_HANDLERS:
             participants = pending_rescue.get("got", {})
             progress = len(participants)
@@ -233,9 +233,7 @@ class Pond:
                 ok=False,
                 title="先解救大肥鱼",
                 lines=lines,
-                buttons=[
-                    Button("🛟 救援", f"养鱼 救援 @{pending_rescue['token']}")
-                ],
+                buttons=[Button("🛟 救援", "养鱼 救援")],
             )
         elif handler_key is None:
             result = self._do_help()
@@ -251,9 +249,8 @@ class Pond:
 
         active_rescue = self._active_rescue()
         if active_rescue:
-            result.buttons = [
-                Button("🛟 救援", f"养鱼 救援 @{active_rescue['token']}")
-            ]
+            # 按钮把纯指令填进输入框；带标记的救援指令只用于校验旧版卡片。
+            result.buttons = [Button("🛟 救援", "养鱼 救援")]
         elif self.state.pending_rescue is not None:
             result.buttons = [
                 button for button in result.buttons if button.command != "养鱼 救援"
@@ -1227,9 +1224,8 @@ class Pond:
         if self.state.pending_play:
             pending = self.state.pending_play
             if pending.get("opened_by") == uid:
-                token = pending.setdefault("token", secrets.token_hex(4))
                 buttons = [
-                    Button(f"泡泡{i}", f"养鱼 玩耍 {i}@{token}")
+                    Button(f"泡泡{i}", f"养鱼 玩耍 {i}")
                     for i in ("①", "②", "③")
                 ]
                 buttons.append(Button("更多", "养鱼 更多"))
@@ -1272,9 +1268,9 @@ class Pond:
         )
         r.deltas = {"活力": -p.vitality_cost}
         r.buttons = [
-            Button("泡泡①", f"养鱼 玩耍 1@{self.state.pending_play['token']}"),
-            Button("泡泡②", f"养鱼 玩耍 2@{self.state.pending_play['token']}"),
-            Button("泡泡③", f"养鱼 玩耍 3@{self.state.pending_play['token']}"),
+            Button("泡泡①", "养鱼 玩耍 1"),
+            Button("泡泡②", "养鱼 玩耍 2"),
+            Button("泡泡③", "养鱼 玩耍 3"),
             Button("更多", "养鱼 更多"),
         ]
         r.data = {"game": "shells", "opened_by": user.display_name}
@@ -1320,6 +1316,7 @@ class Pond:
             )
             r.buttons = self._main_buttons()
             return r
+        # 升级前的旧按钮带标记；标记不符说明点的是已经结束的那一局。
         if token and token != pending.get("token"):
             return ActionResult(
                 ok=False,
@@ -1715,22 +1712,25 @@ class Pond:
         day = today.date().isoformat()
         game = self.state.sports_week
         if not game or game.get("week") != week:
-            game = {"week": week, "entries": {}, "cheers": {}}
+            game = {"week": week, "entries": {}, "cheers": {}, "views": {}}
             self.state.sports_week = game
         choices = {
             "冲刺": ("energy", "爆发", "活力"),
             "绕水草": ("clean", "灵巧", "洁净"),
             "顶泡泡": ("mood", "稳健", "心情"),
         }
-        raw = (arg or "").strip().split("@")
-        pick = raw[0]
-        if len(raw) > 1 and raw[-1] != week:
-            return ActionResult(
-                ok=False,
-                title="本周赛事已更新",
-                lines=["请重新打开运动会，使用本周按钮。"],
-                buttons=[Button("运动会", "养鱼 运动会")],
-            )
+        # 按钮文字不带周标记；旧按钮和手输的「项目@策略@周」仍按周校验。
+        raw = [part for part in re.split(r"[@\s]+", (arg or "").strip()) if part]
+        if raw and re.fullmatch(r"\d{4}-W\d{2}", raw[-1]):
+            if raw[-1] != week:
+                return ActionResult(
+                    ok=False,
+                    title="本周赛事已更新",
+                    lines=["请重新打开运动会，使用本周按钮。"],
+                    buttons=[Button("运动会", "养鱼 运动会")],
+                )
+            raw = raw[:-1]
+        pick = raw[0] if raw else ""
         notice = []
         if pick == "助威":
             if game["cheers"].get(uid) == day:
@@ -1754,7 +1754,8 @@ class Pond:
                     ok=False, title="本周已参赛", lines=["每位鱼友每周参加一次，成绩已记录。"]
                 )
             stat, matched, stat_name = choices[pick]
-            if len(raw) < 3:
+            if len(raw) < 2:
+                game.setdefault("views", {})[uid] = pick
                 scene = {
                     "冲刺": "大肥鱼在起跑线前蹦跶了两下，尾巴已经蓄势待发。",
                     "绕水草": "水草赛道弯弯绕绕，大肥鱼先探出脑袋观察路线。",
@@ -1769,14 +1770,22 @@ class Pond:
                         "本次免费，不扣属性；选定策略即参赛，本周不能重赛。",
                     ],
                     buttons=[
-                        Button(strategy, f"养鱼 运动会 {pick}@{strategy}@{week}")
+                        Button(strategy, f"养鱼 运动会 {pick} {strategy}")
                         for strategy in ("稳健", "灵巧", "爆发")
                     ],
                 )
             strategy = raw[1]
-            if len(raw) != 3 or strategy not in ("稳健", "灵巧", "爆发"):
+            if len(raw) != 2 or strategy not in ("稳健", "灵巧", "爆发"):
                 return ActionResult(
                     ok=False, title="策略无效", lines=["请从运动会项目按钮重新选择策略。"]
+                )
+            # 旧版靠周标记识别旧卡片；现在只认本周看过该项目策略卡片的鱼友。
+            if game.get("views", {}).get(uid) != pick:
+                return ActionResult(
+                    ok=False,
+                    title="本周赛事已更新",
+                    lines=["请重新打开运动会，使用本周按钮。"],
+                    buttons=[Button("运动会", "养鱼 运动会")],
                 )
             score = round(
                 getattr(self.state.fish, stat) * 0.7
@@ -1814,13 +1823,13 @@ class Pond:
                 f"{entry['name']} · {entry['project']} · {entry['strategy']} · {entry['score']:.1f}分"
             )
         buttons = [
-            Button(project, f"养鱼 运动会 {project}@{week}")
+            Button(project, f"养鱼 运动会 {project}")
             for project in choices
             if uid not in entries
         ]
         buttons.extend(
             [
-                Button("助威", f"养鱼 运动会 助威@{week}"),
+                Button("助威", "养鱼 运动会 助威"),
                 Button("看性格", "养鱼 性格"),
                 Button("更多", "养鱼 更多"),
             ]
@@ -2090,10 +2099,10 @@ class Pond:
         step = game["step"] + 1
         text = lines or [f"第 {step}/{game['steps']} 段：来到{scene}，选一条路继续。"]
         text.append("我已经探出脑袋张望啦，点一条路陪我继续逛逛吧～")
-        token = game.setdefault("button_token", game.get("token") or secrets.token_hex(4))
+        # 路线按钮把路线名填进输入框；同趟旅程里路线名不重复，据此识别旧卡片。
         buttons = [
-            Button(left, f"养鱼 游历 1@{token}"),
-            Button(right, f"养鱼 游历 2@{token}"),
+            Button(left, f"养鱼 游历 {left}"),
+            Button(right, f"养鱼 游历 {right}"),
         ]
         return ActionResult(
             event="game_open",
@@ -2165,8 +2174,11 @@ class Pond:
                 buttons=self._main_buttons(),
             )
         pick, _, trip_token = (arg or "").strip().partition("@")
-        current_token = game.get("button_token", game.get("token"))
-        if trip_token and trip_token != current_token:
+        scene, left, right = travel.SCENES[game["step"] % len(travel.SCENES)]
+        # 旧版卡片以回调带阶段标记；路线名不在本段可选路线里，说明点的也是旧卡片。
+        stale_token = bool(trip_token) and trip_token != game.get("button_token", game.get("token"))
+        stale_route = pick in travel.ROUTE_STORIES and pick not in (left, right)
+        if stale_token or stale_route:
             return ActionResult(
                 ok=False,
                 title="这趟旅程已更新",
@@ -2175,6 +2187,7 @@ class Pond:
             )
         if not pick:
             return self._travel_card(game)
+        pick = {left: "1", right: "2"}.get(pick, pick)
         if pick not in ("1", "2"):
             result = self._travel_card(game, ["请选择按钮上的路线继续。"])
             result.ok = False
@@ -2190,7 +2203,6 @@ class Pond:
             user.tokens += token_gain
         game["earned_rice"] += rice_gain
         game["earned_tokens"] += token_gain
-        scene, left, right = travel.SCENES[game["step"] % len(travel.SCENES)]
         route = left if pick == "1" else right
         lines = [
             f"{scene}·{route}：{travel.ROUTE_STORIES[route]}",
@@ -2283,7 +2295,7 @@ class Pond:
                 f"深入：再耗 {cfg.deep_energy:g} 活力，{cfg.success_chance:.0%} 概率找到「{item}」并增加心情 {cfg.mood_gain:g}；",
                 f"否则心情 -{cfg.fail_mood_loss:g}。返回：安全结束，不再消耗活力。",
             ]
-        button_token = game.setdefault("button_token", secrets.token_hex(4))
+        # 选项按钮把选项名填进输入框；两个节点的选项互不重叠，旧卡片的选项在另一节点自然无效。
         return ActionResult(
             event="game_open",
             title=f"鱼塘奇遇 · {title}",
@@ -2293,7 +2305,7 @@ class Pond:
                 f"由 {game['name']} 带我出发，{cfg.expire_min} 分钟内一起把这段故事走完吧。",
                 "今天每人都能陪我来一次，先听故事再选下一步；平安返回或把事情办完才算结束。",
             ],
-            buttons=[Button(choice, f"养鱼 奇遇 {choice}@{button_token}") for choice in choices]
+            buttons=[Button(choice, f"养鱼 奇遇 {choice}") for choice in choices]
             + [Button("更多", "养鱼 更多")],
         )
 
@@ -2432,9 +2444,8 @@ class Pond:
         )
 
     def _guess_buttons(self, game: Dict) -> List[Button]:
-        token = game.get("token", "")
         return [
-            Button(str(n), f"养鱼 猜鱼 {n}@{token}")
+            Button(str(n), f"养鱼 猜鱼 {n}")
             for n in range(game["low"], game["high"] + 1)
         ] + [
             Button("更多", "养鱼 更多")
@@ -2499,6 +2510,7 @@ class Pond:
                 lines=["先发「猜鱼」开局；超时的游戏已结束。"],
                 buttons=self._main_buttons(),
             )
+        # 升级前的旧按钮带标记；标记不符说明点的是已经结束的那一轮。
         if token and token != game.get("token"):
             return ActionResult(
                 ok=False,
@@ -2550,6 +2562,7 @@ class Pond:
         cfg, fish = self.cfg.treasure, self.state.fish
         game = self.state.pending_treasure
         step, _, relay_token = (arg or "").strip().partition("@")
+        # 升级前的旧按钮带标记；标记不符说明点的是已经结束的那一轮。
         if relay_token:
             if not game or relay_token != game.get("token"):
                 return ActionResult(
@@ -2578,9 +2591,8 @@ class Pond:
             self.state.pending_treasure = game
             fish.cooldowns["treasure"] = self.clock()
         expected = roles[len(game["got"])]
-        relay_token = game.setdefault("token", secrets.token_hex(8))
         buttons = [
-            Button(f"接力：{expected}", f"养鱼 寻宝 {expected}@{relay_token}"),
+            Button(f"接力：{expected}", f"养鱼 寻宝 {expected}"),
             Button("更多", "养鱼 更多"),
         ]
         if not step:
@@ -2613,7 +2625,7 @@ class Pond:
                     f"{user.display_name} 完成了{step}！进度 {len(game['got'])}/3，等另一位鱼友「寻宝 {next_role}」。"
                 ],
                 buttons=[
-                    Button(f"接力：{next_role}", f"养鱼 寻宝 {next_role}@{next_token}"),
+                    Button(f"接力：{next_role}", f"养鱼 寻宝 {next_role}"),
                     Button("更多", "养鱼 更多"),
                 ],
             )
