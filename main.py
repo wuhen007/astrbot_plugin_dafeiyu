@@ -25,7 +25,7 @@ from pathlib import Path
 from weakref import WeakValueDictionary
 
 from astrbot.api import AstrBotConfig, logger
-from astrbot.api.event import AstrMessageEvent
+from astrbot.api.event import AstrMessageEvent, MessageChain
 from astrbot.api.star import Context, Star, register
 
 PLUGIN_DIR = Path(__file__).resolve().parent
@@ -59,9 +59,19 @@ except ImportError:
 _command_dec = None
 _emt_dec = None
 _EMT = None
+_on_waiting_llm_dec = None
+_after_message_sent_dec = None
 try:
     from astrbot.api.event.filter import EventMessageType as _EMT  # noqa: E402
     from astrbot.api.event.filter import event_message_type as _emt_dec
+except ImportError:
+    pass
+try:
+    from astrbot.api.event.filter import after_message_sent as _after_message_sent_dec
+except ImportError:
+    pass
+try:
+    from astrbot.api.event.filter import on_waiting_llm_request as _on_waiting_llm_dec
 except ImportError:
     pass
 _command_dec = None
@@ -597,6 +607,13 @@ class DaFeiYuPlugin(Star):
         h = hashlib.md5(session.encode("utf-8")).hexdigest()[:10]
         return render_fish_png(pond.state, str(self._image_dir / f"{h}.png"), config=pond.cfg)
 
+    async def _send_pending_chat_reward(self, event: AstrMessageEvent):
+        notice = event.get_extra("dafeiyu_chat_reward_notice")
+        if not notice:
+            return
+        event.set_extra("dafeiyu_chat_reward_notice", None)
+        await event.send(MessageChain().message(notice))
+
     def _md(self, text: str) -> str:
         return md_text(text)
 
@@ -803,9 +820,34 @@ class DaFeiYuPlugin(Star):
                     reward = await asyncio.to_thread(pond.chat_reward, uid, _sender_name(event))
                 if reward:
                     item = "白饭" if reward == "rice" else "Token"
-                    yield event.plain_result(f"大肥鱼和你聊的很开心，意外获得了 {item} ×1！发送「/养鱼」打开面板，继续使用道具陪我玩吧～")
+                    notice = (
+                        f"大肥鱼和你聊的很开心，意外获得了 {item} ×1！"
+                        "发送「/养鱼」打开面板，继续使用道具陪我玩吧～"
+                    )
+                    if getattr(event, "is_at_or_wake_command", False):
+                        event.set_extra("dafeiyu_chat_reward_notice", notice)
+                    else:
+                        await event.send(MessageChain().message(notice))
             except Exception:
                 logger.exception("[肥鱼养成记] 群聊奖励处理失败")
+
+        if _on_waiting_llm_dec is not None:
+
+            @_on_waiting_llm_dec()
+            async def on_chat_reward_before_llm(self, event: AstrMessageEvent):
+                try:
+                    await self._send_pending_chat_reward(event)
+                except Exception:
+                    logger.exception("[肥鱼养成记] 发送群聊奖励提示失败")
+
+        if _after_message_sent_dec is not None:
+
+            @_after_message_sent_dec()
+            async def on_chat_reward_after_reply(self, event: AstrMessageEvent):
+                try:
+                    await self._send_pending_chat_reward(event)
+                except Exception:
+                    logger.exception("[肥鱼养成记] 补发群聊奖励提示失败")
 
         @_emt_dec(_EMT.ALL, priority=100)
         async def on_nickname_reply(self, event: AstrMessageEvent):
