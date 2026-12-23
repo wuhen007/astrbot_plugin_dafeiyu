@@ -608,11 +608,15 @@ class DaFeiYuPlugin(Star):
         return render_fish_png(pond.state, str(self._image_dir / f"{h}.png"), config=pond.cfg)
 
     async def _send_pending_chat_reward(self, event: AstrMessageEvent):
-        notice = event.get_extra("dafeiyu_chat_reward_notice")
-        if not notice:
+        reward_notice = event.get_extra("dafeiyu_chat_reward_notice")
+        if not reward_notice:
             return
         event.set_extra("dafeiyu_chat_reward_notice", None)
-        await event.send(MessageChain().message(notice))
+        await event.send(
+            MessageChain()
+            .at(reward_notice["name"], reward_notice["uid"])
+            .message(reward_notice["text"])
+        )
 
     def _md(self, text: str) -> str:
         return md_text(text)
@@ -814,20 +818,21 @@ class DaFeiYuPlugin(Star):
                     return
                 if not any(name in text for name in _CHAT_REWARD_NAMES) and not mentioned:
                     return
+                sender_name = _sender_name(event) or uid
                 lock = self._locks.setdefault(session, asyncio.Lock())
                 async with lock:
                     pond = await asyncio.to_thread(self._get_pond, event)
-                    reward = await asyncio.to_thread(pond.chat_reward, uid, _sender_name(event))
+                    reward = await asyncio.to_thread(pond.chat_reward, uid, sender_name)
                 if reward:
                     item = "白饭" if reward == "rice" else "Token"
-                    notice = (
-                        f"大肥鱼和你聊的很开心，意外获得了 {item} ×1！"
-                        "发送「/养鱼」打开面板，继续使用道具陪我玩吧～"
-                    )
+                    notice = f"大肥鱼和你聊的很开心，意外获得了 {item} ×1！"
+                    notice += "发送「/养鱼」打开面板，继续使用道具陪我玩吧～"
+                    reward_notice = {"uid": uid, "name": sender_name, "text": notice}
                     if getattr(event, "is_at_or_wake_command", False):
-                        event.set_extra("dafeiyu_chat_reward_notice", notice)
+                        event.set_extra("dafeiyu_chat_reward_notice", reward_notice)
                     else:
-                        await event.send(MessageChain().message(notice))
+                        event.set_extra("dafeiyu_chat_reward_notice", reward_notice)
+                        await self._send_pending_chat_reward(event)
             except Exception:
                 logger.exception("[肥鱼养成记] 群聊奖励处理失败")
 
