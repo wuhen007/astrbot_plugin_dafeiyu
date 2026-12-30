@@ -196,6 +196,8 @@ def _stub_astrbot(monkeypatch):
 def plugin(tmp_path, monkeypatch):
     _stub_astrbot(monkeypatch)
     sys.modules.pop("main", None)
+    for name in [k for k in list(sys.modules) if k == "compat" or k.startswith("compat.")]:
+        sys.modules.pop(name, None)
     main = importlib.import_module("main")
     # 贴图源置离线：测试聚焦发送结构与昵称流程，不联网
     import render.stickers as ss
@@ -522,7 +524,7 @@ def test_stateful_choices_fill_the_input_box_like_other_buttons(plugin):
         ],
     )
     rows = p._build_rows(result)
-    keyboard = main._build_keyboard_locally(rows)
+    keyboard = main.qq_command_button.build_keyboard(rows)
     buttons = [button for row in keyboard["content"]["rows"] for button in row["buttons"]]
     actions = [button["action"] for button in buttons]
     visible_commands = " ".join(row.fallback_text or "" for row in rows)
@@ -579,7 +581,7 @@ def test_travel_route_buttons_fill_route_names_and_advance_the_trip(plugin):
     )
 
     opened = _run(_gather(p.cmd_yangyu(FakeEvent(message_str="/游历"))))[-1]
-    keyboard = main._build_keyboard_locally(_rows(opened, main))
+    keyboard = main.qq_command_button.build_keyboard(_rows(opened, main))
     actions = [
         button["action"] for row in keyboard["content"]["rows"] for button in row["buttons"]
     ]
@@ -603,7 +605,7 @@ def test_rescue_button_fills_a_plain_command_without_the_event_token(plugin):
     }
 
     blocked = _run(_gather(p.cmd_yangyu(FakeEvent(message_str="/养鱼 投喂"))))[-1]
-    keyboard = main._build_keyboard_locally(_rows(blocked, main))
+    keyboard = main.qq_command_button.build_keyboard(_rows(blocked, main))
     actions = [
         button["action"] for row in keyboard["content"]["rows"] for button in row["buttons"]
     ]
@@ -645,7 +647,7 @@ def test_game_buttons_fill_plain_commands_without_tags(plugin):
 
     filled = []
     for result in cards:
-        keyboard = main._build_keyboard_locally(p._build_rows(result))
+        keyboard = main.qq_command_button.build_keyboard(p._build_rows(result))
         actions = [
             button["action"]
             for row in keyboard["content"]["rows"]
@@ -872,6 +874,85 @@ def test_terminate_disables_shim_inside_foreign_keyboard_wrapper(plugin, monkeyp
     assert FakeTarget._parse_keyboard is foreign_wrapper
     assert FakeTarget._parse_keyboard(chain) == {"foreign": {"original": True}}
     assert not hasattr(FakeTarget, "_dfy_cmd_patched")
+
+
+def _fake_qq_target(monkeypatch, cls):
+    monkeypatch.setitem(
+        sys.modules,
+        "astrbot.core.platform.sources.qqofficial.qqofficial_message_event",
+        types.SimpleNamespace(QQOfficialMessageEvent=cls),
+    )
+
+
+def test_command_button_compat_falls_back_to_official_parser_on_bad_button_data(plugin, monkeypatch):
+    main, _, _ = plugin
+    calls = []
+
+    class FakeTarget:
+        @staticmethod
+        def _parse_keyboard(message_chain):
+            calls.append(message_chain)
+            return {"official": True}
+
+    _fake_qq_target(monkeypatch, FakeTarget)
+    assert main._install_command_button_patch() is True
+
+    # 缺 cmd 的自家按钮：本地构建抛错 -> 回退官方解析（回调按钮仍能工作）
+    row = main.ActionRow(
+        buttons=[
+            main.Button(
+                id="dfy:游历:1", label="游历", action=main.CallbackAction(data={"callback_data": "x"})
+            )
+        ]
+    )
+    chain = types.SimpleNamespace(chain=[row])
+    assert FakeTarget._parse_keyboard(chain) == {"official": True}
+    assert len(calls) == 1
+
+
+def test_command_button_compat_rejects_changed_parser_signature(plugin, monkeypatch):
+    main, _, _ = plugin
+
+    class FakeTarget:
+        @staticmethod
+        def _parse_keyboard():  # 接口签名变了，不再接收消息链
+            return None
+
+    _fake_qq_target(monkeypatch, FakeTarget)
+    assert main._install_command_button_patch() is False
+    assert not hasattr(FakeTarget, "_dfy_cmd_patched")
+
+
+def test_command_button_compat_reads_keyboard_limits_from_adapter(plugin, monkeypatch):
+    main, _, _ = plugin
+
+    class FakeTarget:
+        KEYBOARD_MAX_ROWS = 5
+        KEYBOARD_MAX_BUTTONS_PER_ROW = 5
+        KEYBOARD_LABEL_MAX_CHARS = 4
+        KEYBOARD_ACTION_DATA_MAX_BYTES = 1024
+
+        @staticmethod
+        def _parse_keyboard(message_chain):
+            return {"official": True}
+
+    _fake_qq_target(monkeypatch, FakeTarget)
+    assert main._install_command_button_patch() is True
+
+    row = main.ActionRow(
+        buttons=[
+            main.Button(
+                id="dfy:商店||商店",
+                label="🏮 商店",
+                action=main.CallbackAction(data={"cmd": "/养鱼 商店", "act": "商店", "arg": None}),
+            )
+        ]
+    )
+    keyboard = FakeTarget._parse_keyboard(types.SimpleNamespace(chain=[row]))
+    button = keyboard["content"]["rows"][0]["buttons"][0]
+    assert button["render_data"]["label"] == "🏮 商店"[:4]
+    assert button["action"]["type"] == 2
+    assert button["action"]["data"] == "/养鱼 商店"
 
 
 def test_dispatch_without_optional_button_api_still_returns_plain_result(plugin, monkeypatch):
@@ -1294,7 +1375,7 @@ def test_adventure_button_roundtrip(plugin):
     main, p, tmp = plugin
     _open_minigames(p)
     results = _run(_gather(p.cmd_yangyu(FakeEvent(message_str="/奇遇"))))
-    keyboard = main._build_keyboard_locally(_rows(results[-1], main))
+    keyboard = main.qq_command_button.build_keyboard(_rows(results[-1], main))
     action = keyboard["content"]["rows"][0]["buttons"][0]["action"]
 
     # 点按钮后客户端把指令填进输入框，用户发送后走文字指令
@@ -1350,7 +1431,7 @@ def test_sports_strategy_button_fills_the_input_box(plugin, prefix):
     main, p, tmp = plugin
     _open_minigames(p)
     results = _run(_gather(p.cmd_yangyu(FakeEvent(message_str=prefix + "运动会 冲刺"))))
-    keyboard = main._build_keyboard_locally(_rows(results[-1], main))
+    keyboard = main.qq_command_button.build_keyboard(_rows(results[-1], main))
     action = keyboard["content"]["rows"][0]["buttons"][2]["action"]
 
     # 点按钮后客户端把指令填进输入框，用户发送后走文字指令

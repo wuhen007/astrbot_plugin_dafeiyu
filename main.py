@@ -3,9 +3,10 @@
 发送模式（与 zhutian/实测可用实现对齐）：
 - 「md 文本卡 + 指令按钮」：Plain(_md(text)) + ActionRow(Button...) +
   use_markdown(True)；_md 用硬换行保留文字分行
-- 指令按钮：对 qqofficial 适配器 _parse_keyboard 挂补丁，把回调按钮改写为
-  QQ action.type=2——点击后由客户端以用户身份发送指令文本（群里可见，
-  与原版一致），不再触发其它插件的 catch-all 回调
+- 指令按钮：按钮数据带指令（cmd/act/arg）。公开接口暂无「指令型按钮」，由
+  compat/qq_command_button.py 兼容层把本插件按钮在 QQ 官方适配器上改写为
+  QQ action.type=2——点击后由客户端以用户身份发送指令文本；兼容层不可用时
+  自动回退官方回调（on_button 仍能分发点击），不阻塞其它插件与框架
 - 贴图/鱼图直接发原图，不做背景合成；按钮交互事件一律不发图
 - 名号：优先采用平台昵称，未收到时引导，直接回复昵称文本即可登记（_pending +
   ALL 消息监听器），也可用「养鱼 昵称 名字」/「养鱼 跳过」
@@ -41,6 +42,7 @@ import inspect as _inspect  # noqa: E402
 # 只清理该前缀的模块；若用顶层 from game / from render，旧模块会滞留在
 # sys.modules 里，更新后的 main.py 会导入到上一版的旧模块（新增导出直接 ImportError）。
 if __package__:
+    from .compat import qq_command_button  # noqa: E402
     from .game import (  # noqa: E402
         COMMANDS,
         GameConfig,
@@ -60,6 +62,7 @@ if __package__:
     from .render import stickers as sticker_src  # noqa: E402
     from .render.fishimg import render_memorial_png  # noqa: E402
 else:
+    from compat import qq_command_button  # noqa: E402
     from game import (  # noqa: E402
         COMMANDS,
         GameConfig,
@@ -149,9 +152,6 @@ _ALIAS_NAMES = _SAFE_BARE_ALIASES | {
 _BTN_PREFIX = "dfy:"
 _CALLBACK_PREFIX = "dfy:cb:"
 _CALLBACK_DATA_PREFIX = "dfycb:"
-_QQ_PATCH_TARGET = None
-_QQ_PATCH_ORIGINAL = None
-_QQ_PATCH_SHIM = None
 _NICK_TTL = 180.0  # 登记引导的有效期（秒），过期重新引导
 _NICK_CLEAN_INTERVAL = 60.0
 _NICK_MAX = 12
@@ -240,119 +240,13 @@ def _default_data_dir() -> Path:
     return PLUGIN_DIR.parent.parent / "plugin_data" / "astrbot_plugin_dafeiyu"
 
 
-def _build_keyboard_locally(rows_components) -> dict:
-    """本地构建 QQ 键盘：按钮一律把指令填进输入框，不再构建静默回调按钮。"""
-    style_cls = getattr(Button, "Style", None)
-    style_map = {}
-    if style_cls is not None:
-        style_map = {
-            getattr(style_cls, n, None): v
-            for n, v in (("DEFAULT", 0), ("PRIMARY", 3), ("SUCCESS", 1), ("DANGER", 0))
-        }
-        style_map.pop(None, None)
-    out_rows = []
-    for row in rows_components:
-        buttons = []
-        for btn in row.buttons:
-            data = getattr(btn.action, "data", None) or {}
-            cmd = str(data.get("cmd") or "")
-            label = str(btn.label)[:10]
-            buttons.append(
-                {
-                    "id": str(btn.id)[:64],
-                    "render_data": {
-                        "label": label,
-                        "visited_label": label,
-                        "style": style_map.get(btn.style, 0),
-                    },
-                    "action": {
-                        "type": 2,
-                        "permission": {"type": 2},
-                        "data": cmd,
-                        "enter": True,
-                        "unsupport_tips": f"请直接发送：{cmd}",
-                    },
-                }
-            )
-        out_rows.append({"buttons": buttons})
-    return {"content": {"rows": out_rows}}
-
-
 def _install_command_button_patch() -> bool:
-    """为肥鱼按钮直接构建 QQ 键盘，混有其他插件的按钮时使用已有解析器。"""
-    try:
-        from astrbot.core.platform.sources.qqofficial.qqofficial_message_event import (
-            QQOfficialMessageEvent as Target,
-        )
-    except Exception:
-        return False
-    global _QQ_PATCH_TARGET, _QQ_PATCH_ORIGINAL, _QQ_PATCH_SHIM
-    original = getattr(Target, "_parse_keyboard", None)
-    if getattr(Target, "_dfy_cmd_patched", False):
-        if _QQ_PATCH_TARGET is Target and _QQ_PATCH_SHIM._dfy_active:
-            return True
-        # 旧版只在类上留了标记。外层包装器也可能捕获名为 original 的变量。
-        if (
-            getattr(original, "__globals__", {}).get("__name__") != __name__
-            or getattr(original, "__qualname__", None)
-            != "_install_command_button_patch.<locals>.shim"
-        ):
-            logger.warning("[肥鱼养成记] 旧版 QQ 键盘补丁外有其他包装器，请重启 AstrBot")
-            return False
-        previous = getattr(original, "_dfy_original", None)
-        if not callable(previous):
-            closure = getattr(original, "__closure__", None) or ()
-            freevars = getattr(getattr(original, "__code__", None), "co_freevars", ())
-            previous = next(
-                (
-                    cell.cell_contents
-                    for name, cell in zip(freevars, closure)
-                    if name == "original" and callable(cell.cell_contents)
-                ),
-                None,
-            )
-        if not callable(previous):
-            logger.warning(
-                "[肥鱼养成记] 检测到旧版 QQ 键盘补丁且无法恢复原方法；请重启 AstrBot"
-            )
-            return False
-        original = previous
-    if not callable(original):
-        logger.warning("[肥鱼养成记] QQ 适配器无 _parse_keyboard，跳过指令按钮补丁")
-        return False
+    """启用 QQ 指令按钮兼容层（受控适配见 compat/qq_command_button.py）。
 
-    def shim(message_chain):
-        if not shim._dfy_active:
-            return original(message_chain)
-        rows = [c for c in message_chain.chain if isinstance(c, ActionRow) and c.buttons]
-        all_buttons = [b for r in rows for b in r.buttons]
-        ours = bool(all_buttons) and all(
-            str(getattr(b, "id", "")).startswith((_BTN_PREFIX, _CALLBACK_PREFIX))
-            and isinstance(getattr(b.action, "data", None), dict)
-            and (b.action.data.get("cmd") or b.action.data.get("callback_data"))
-            for b in all_buttons
-        )
-        if ours:
-            try:
-                payload = _build_keyboard_locally(rows)
-                logger.debug(f"[dafeiyu-shim] 本地构建指令键盘：{len(all_buttons)} 按钮")
-                return payload
-            except Exception as e:
-                logger.warning(f"[dafeiyu-shim] 本地构建失败({e})，回退原逻辑")
-        return original(message_chain)
-
-    shim._dfy_original = original
-    shim._dfy_active = True
-
-    try:
-        Target._parse_keyboard = staticmethod(shim)
-        Target._dfy_cmd_patched = True
-        _QQ_PATCH_TARGET = Target
-        _QQ_PATCH_ORIGINAL = original
-        _QQ_PATCH_SHIM = shim
-        return True
-    except Exception:
-        return False
+    兼容层只在 QQ 官方适配器与私有键盘接口可用时生效；不可用时按钮走官方回调，
+    on_button 照常分发点击。
+    """
+    return qq_command_button.install(prefixes=(_BTN_PREFIX, _CALLBACK_PREFIX))
 
 
 _patch_ok = _install_command_button_patch()
@@ -364,8 +258,8 @@ logger.info(
     _emt_dec is not None,
 )
 logger.info(
-    "[肥鱼养成记] 指令按钮补丁（点按钮=发指令）：%s",
-    "已安装" if _patch_ok else "不可用（退回回调交互按钮）",
+    "[肥鱼养成记] 指令按钮兼容层（点击按钮=发指令）：%s",
+    "已启用" if _patch_ok else "未启用（按钮走官方回调）",
 )
 
 
@@ -426,17 +320,8 @@ class DaFeiYuPlugin(Star):
         )
 
     async def terminate(self):
-        global _QQ_PATCH_TARGET, _QQ_PATCH_ORIGINAL, _QQ_PATCH_SHIM
-        if _QQ_PATCH_TARGET is None:
-            return
-        # 其他插件可能仍持有我们的补丁，停用后直接调用它原先捕获的方法。
-        _QQ_PATCH_SHIM._dfy_active = False
-        current = getattr(_QQ_PATCH_TARGET, "_parse_keyboard", None)
-        if current is _QQ_PATCH_SHIM:
-            _QQ_PATCH_TARGET._parse_keyboard = staticmethod(_QQ_PATCH_ORIGINAL)
-        if getattr(_QQ_PATCH_TARGET, "_dfy_cmd_patched", False):
-            delattr(_QQ_PATCH_TARGET, "_dfy_cmd_patched")
-        _QQ_PATCH_TARGET = _QQ_PATCH_ORIGINAL = _QQ_PATCH_SHIM = None
+        # 其他插件可能仍持有兼容层包装，停用后它会把调用交回原实现。
+        qq_command_button.uninstall()
 
     # ------------------------------------------------------------ 内部
     def _get_pond(self, event) -> Pond:
