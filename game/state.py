@@ -87,6 +87,7 @@ class UserInfo:
     cooldowns: Dict[str, float] = field(default_factory=dict)  # 动作 -> 个人上次执行时刻
     last_adventure_day: Optional[str] = None
     keepsakes: Dict[str, int] = field(default_factory=dict)
+    wardrobe: List[str] = field(default_factory=list)  # 已购服饰 id（永久，换鱼保留）
     materials: int = 0
     sports_badges: int = 0
     last_chat_attempt_at: Optional[float] = None
@@ -112,6 +113,7 @@ class UserInfo:
             "cooldowns": dict(self.cooldowns),
             "last_adventure_day": self.last_adventure_day,
             "keepsakes": dict(self.keepsakes),
+            "wardrobe": list(self.wardrobe),
             "materials": self.materials,
             "sports_badges": self.sports_badges,
             "last_chat_attempt_at": self.last_chat_attempt_at,
@@ -140,6 +142,7 @@ class UserInfo:
             cooldowns={k: float(v) for k, v in (d.get("cooldowns") or {}).items()},
             last_adventure_day=d.get("last_adventure_day"),
             keepsakes=dict(d.get("keepsakes") or {}),
+            wardrobe=[str(item) for item in (d.get("wardrobe") or [])],
             materials=int(d.get("materials", 0)),
             sports_badges=int(d.get("sports_badges", 0)),
             last_chat_attempt_at=d.get("last_chat_attempt_at"),
@@ -175,6 +178,7 @@ class PondState:
     daily_heartwish: Optional[Dict] = None
     story_flags: List[str] = field(default_factory=list)
     decorations: Dict[str, Dict[str, int]] = field(default_factory=dict)
+    outfit: Dict[str, str] = field(default_factory=dict)  # 当前装扮：部位 -> 服饰 id（全塘共享）
     round_stats: Dict[str, Dict[str, int]] = field(default_factory=dict)
     round_events: List[str] = field(default_factory=list)
     sports_week: Optional[Dict] = None
@@ -204,6 +208,7 @@ class PondState:
             "daily_heartwish": self.daily_heartwish,
             "story_flags": list(self.story_flags),
             "decorations": self.decorations,
+            "outfit": dict(self.outfit),
             "round_stats": self.round_stats,
             "round_events": list(self.round_events),
             "sports_week": self.sports_week,
@@ -236,6 +241,7 @@ class PondState:
             daily_heartwish=d.get("daily_heartwish"),
             story_flags=list(d.get("story_flags") or []),
             decorations=dict(d.get("decorations") or {}),
+            outfit={str(k): str(v) for k, v in (d.get("outfit") or {}).items()},
             round_stats=dict(d.get("round_stats") or {}),
             round_events=list(d.get("round_events") or []),
             sports_week=d.get("sports_week"),

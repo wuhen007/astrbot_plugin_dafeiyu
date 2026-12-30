@@ -69,7 +69,7 @@ def _load_font(size):
 
 
 def render_card_png(state, lines, out_path, config=None, custom_img=None,
-                    scene: bool = True) -> str:
+                    scene: bool = True, force_chibi: bool = False) -> str:
     """状态卡：lines 逐行画进文本面板；scene=True 时下方再画鱼塘场景
     （custom_img 提供时贴自定义贴图）。scene=False 则只输出白底文字面板，
     排版完全由渲染决定（不受平台文本改写影响）。"""
@@ -113,12 +113,18 @@ def render_card_png(state, lines, out_path, config=None, custom_img=None,
             d.line((0, panel_h - 5, _W, panel_h - 5), fill=(*_PANEL_LINE, 255), width=2)
 
     if scene:
-        _draw_scene(d, img, state, rng, cfg, y_off=panel_h, custom_img=custom_img)
+        _draw_scene(d, img, state, rng, cfg, y_off=panel_h, custom_img=custom_img,
+                    force_chibi=force_chibi)
 
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     img.convert("RGB").save(out, "PNG")
     return str(out)
+
+
+def render_chibi_card_png(state, lines, out_path, config=None) -> str:
+    """换装展示卡：无论是否已穿服饰，角色都用 DeepSeek 拟人 Q 版模特（底图/叠层/全套）。"""
+    return render_card_png(state, lines, out_path, config=config, force_chibi=True)
 
 
 def render_fish_png(state, out_path, config=None) -> str:
@@ -133,7 +139,7 @@ def render_fish_png(state, out_path, config=None) -> str:
     return render_card_png(state, lines, out_path, config=config)
 
 
-def _draw_scene(d, img, state, rng, cfg, y_off, custom_img):
+def _draw_scene(d, img, state, rng, cfg, y_off, custom_img, force_chibi=False):
     fish = state.fish
     clean_t = max(0.0, min(1.0, fish.clean / 100.0))
     H = y_off + _SCENE_H
@@ -147,16 +153,27 @@ def _draw_scene(d, img, state, rng, cfg, y_off, custom_img):
     if state.end_reason == "runaway":
         _draw_sign(d, y_off)
     else:
+        chibi = None
+        outfit = getattr(state, "outfit", None)
+        if not custom_img and (force_chibi or outfit):
+            from render import chibi as chibi_mod
+
+            if chibi_mod.available():
+                chibi = chibi_mod.compose(outfit if outfit else {})
         _draw_fish(d, img, fish, rng, cfg, state.end_reason == "graduated",
-                   y_off, custom_img)
+                   y_off, custom_img, chibi)
         if state.end_reason == "graduated":
             _draw_confetti(d, rng, y_off, H)
 
 
-def _draw_fish(d, img, fish, rng, cfg, graduated, y_off, custom_img):
+def _draw_fish(d, img, fish, rng, cfg, graduated, y_off, custom_img, chibi=None):
     if custom_img:
         _paste_sticker(d, img, custom_img, y_off)
         _draw_bubbles(d, fish, y_off + 150)
+        return
+    if chibi is not None:
+        _paste_chibi(img, chibi, y_off)
+        _draw_side_bubbles(d, fish, y_off)
         return
     w = max(6.0, min(cfg.max_weight, fish.weight))
     L = 120 + w * 2.2                       # 体长随体重
@@ -221,6 +238,26 @@ def _draw_bubbles(d, fish, ey):
     """吐泡泡（数量随心情）。"""
     for i in range(1 + int(fish.mood // 40)):
         bx, by, r = 330 + 26 + i * 16, ey - 26 - i * 20, 4 + i * 2
+        d.ellipse((bx - r, by - r, bx + r, by + r), outline=(240, 250, 255, 255), width=2)
+
+
+def _paste_chibi(img, chibi, y_off):
+    """换装模特图：等比缩放贴到水域中央（方形画布留白多，取 330×320 框）。"""
+    try:
+        max_w, max_h = 330, 320
+        ratio = min(max_w / max(1, chibi.width), max_h / max(1, chibi.height))
+        pic = chibi.resize((max(1, int(chibi.width * ratio)),
+                            max(1, int(chibi.height * ratio))))
+        cx, cy = 330, y_off + 196
+        img.alpha_composite(pic, (int(cx - pic.width / 2), int(cy - pic.height / 2)))
+    except Exception:
+        pass
+
+
+def _draw_side_bubbles(d, fish, y_off):
+    """换装模特的泡泡画在身侧，避免压在帽子/头饰上。"""
+    for i in range(1 + int(fish.mood // 40)):
+        bx, by, r = 512 + i * 16, y_off + 150 - i * 20, 4 + i * 2
         d.ellipse((bx - r, by - r, bx + r, by + r), outline=(240, 250, 255, 255), width=2)
 
 
@@ -292,7 +329,9 @@ def render_memorial_png(page, out_path, config=None):
         return render_card_png(PondState(), ["鱼塘纪念册", *memorial_lines(page)], out_path, scene=False)
     fish = snapshot.get("fish")
     decorations = snapshot.get("decorations")
+    outfit = snapshot.get("outfit")
     state = PondState(fish=FishState.from_dict(fish if isinstance(fish, dict) else {}),
                       end_reason=page.get("reason"),
-                      decorations=decorations if isinstance(decorations, dict) else {})
+                      decorations=decorations if isinstance(decorations, dict) else {},
+                      outfit=outfit if isinstance(outfit, dict) else {})
     return render_card_png(state, ["鱼塘纪念册", *memorial_lines(page)], out_path, config=config)

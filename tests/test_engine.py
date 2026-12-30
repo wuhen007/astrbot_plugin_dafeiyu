@@ -503,7 +503,7 @@ def test_feed_basic():
     labels = [button.label for button in r.buttons]
     assert "养鱼 投喂" in {button.command for button in r.buttons}
     assert any(label.endswith("更多") for label in labels)
-    assert any(label.endswith("小游戏") for label in labels)
+    assert any(label.endswith("商店") for label in labels)
     assert r.deltas["饱腹"] == pytest.approx(22.0)
     assert 1.5 <= r.deltas["体重"] <= 3.5
     assert r.deltas["经验"] == 8
@@ -521,7 +521,7 @@ def test_sign_result_keeps_completed_action_visible_to_other_group_members():
     labels = [button.label for button in result.buttons]
     assert "📅 签到" in labels
     assert any(label.endswith("更多") for label in labels)
-    assert any(label.endswith("小游戏") for label in labels)
+    assert any(label.endswith("商店") for label in labels)
 
 
 def test_sign_result_shows_travel_button_before_minigames_are_unlocked():
@@ -587,7 +587,7 @@ def test_game_result_menu_keeps_basic_group_actions_and_explains_other_choices()
     commands = {button.command for button in result.buttons}
     text = " ".join(result.lines)
 
-    assert {"养鱼 投喂", "养鱼 逗鱼", "养鱼 净水", "养鱼 小游戏", "养鱼 更多"} <= commands
+    assert {"养鱼 投喂", "养鱼 逗鱼", "养鱼 净水", "养鱼 商店", "养鱼 更多"} <= commands
     assert "刚才陪我玩了套圈" in text
     assert "我还可以" in text
 

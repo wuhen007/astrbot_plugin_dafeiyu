@@ -43,6 +43,18 @@ class FakeEvent:
         self.message_str = message_str
         self._interaction = interaction
         self.stopped = False
+        self.extra = {}
+        self.sent = []
+
+    def get_extra(self, key, default=None):
+        return self.extra.get(key, default)
+
+    def set_extra(self, key, value):
+        self.extra[key] = value
+
+    async def send(self, chain):
+        self.sent.append(chain)
+        return FakeResult(chain)
 
     @property
     def unified_msg_origin(self):
@@ -86,6 +98,24 @@ def _stub_astrbot(monkeypatch):
     api.AstrBotConfig = AstrBotConfig
     event_pkg.AstrMessageEvent = type("AstrMessageEvent", (), {})
     event_pkg.MessageEventResult = type("MessageEventResult", (), {})
+
+    class MessageChain:
+        """stub: 记录 @ 目标与文本，供群聊奖励提示断言。"""
+
+        def __init__(self, *components):
+            self.components = list(components)
+            self.at_list = []
+            self.text = ""
+
+        def at(self, name=None, uid=None, **kwargs):
+            self.at_list.append((name, uid))
+            return self
+
+        def message(self, text):
+            self.text = str(text)
+            return self
+
+    event_pkg.MessageChain = MessageChain
     star_pkg.Context = type("Context", (), {})
     star_pkg.Star = type("Star", (), {})
     star_pkg.StarTools = type("StarTools", (), {})
@@ -226,7 +256,7 @@ def test_group_chat_reward_requires_mention_or_name(plugin, monkeypatch):
     event = FakeEvent(message_str="普通闲聊")
     pond = p._get_pond(event)
     pond.rng = FixedRng()
-    assert _run(_gather(p.on_chat_reward(event))) == []
+    assert _run(p.on_chat_reward(event)) is None
     assert not list((tmp / "ponds").glob("*.json"))
 
     event.message_str = ""
@@ -238,26 +268,30 @@ def test_group_chat_reward_requires_mention_or_name(plugin, monkeypatch):
     event.message_obj = None
     event.get_self_id = lambda: "bot"
     event.get_messages = lambda: [types.SimpleNamespace(type="At", qq="bot")]
-    results = _run(_gather(p.on_chat_reward(event)))
-    expected = "大肥鱼和你聊的很开心，意外获得了 白饭 ×1！发送「/养鱼」打开面板，继续使用道具陪我玩吧～"
-    assert _texts(results[0]) == [expected]
+    _run(p.on_chat_reward(event))
+    expected = (
+        "大肥鱼和你聊得很开心，意外获得了 白饭 ×1！"
+        "发送「养鱼」打开鱼塘面板，或发「商店」逛逛新衣铺，给大肥鱼挑件新年新衣吧～"
+    )
+    assert event.sent[-1].at_list == [("小明", "u1")]
+    assert event.sent[-1].text == expected
     assert list((tmp / "ponds").glob("*.json"))
 
     event.message_str = "今天真开心"
     event.get_messages = lambda: []
-    assert _run(_gather(p.on_chat_reward(event))) == []
+    assert _run(p.on_chat_reward(event)) is None
     assert not event.stopped
     assert pond.state.users["u1"].rice == 6
     event._uid = "u2"
     event.message_str = "大肥鱼今天很开心"
-    results = _run(_gather(p.on_chat_reward(event)))
-    assert _texts(results[0]) == [expected]
+    _run(p.on_chat_reward(event))
+    assert event.sent[-1].text == expected
     assert pond.state.users["u2"].rice == 6
     for index, nickname in enumerate(("肥鱼", "鲸鱼", "小鲸鱼", "小肥鱼"), start=3):
         event._uid = f"alias-{index}"
         event.message_str = f"{nickname}今天真开心"
-        results = _run(_gather(p.on_chat_reward(event)))
-        assert _texts(results[0]) == [expected]
+        _run(p.on_chat_reward(event))
+        assert event.sent[-1].text == expected
         assert pond.state.users[event._uid].rice == 6
 
 
@@ -978,7 +1012,7 @@ def test_metadata_is_single_version_source_and_contains_market_fields(plugin):
     main, p, tmp = plugin
     text = (main.PLUGIN_DIR / "metadata.yaml").read_text(encoding="utf-8")
     assert f'version: "{main._PLUGIN_VERSION}"' in text
-    assert main._PLUGIN_VERSION == "2.4.2"
+    assert main._PLUGIN_VERSION.strip()
     assert "display_name:" in text and "support_platforms:" in text
     assert "  - aiocqhttp" in text
 

@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Callable, Dict, List, Optional, Tuple
 
-from . import actions, growth, travel
+from . import actions, costumes, growth, travel
 from .adventures import STORIES
 from .config import FISH_NAMES, STAGE_NAMES, GameConfig
 from .decorations import DECORATIONS, completed
@@ -66,6 +66,13 @@ COMMANDS: Dict[str, str] = {
     "委托": "weekly",
     "周报": "weekly_reports",
     "日记": "diary",
+    "商店": "shop",
+    "服饰": "shop",
+    "换装": "outfit",
+    "试衣间": "outfit",
+    "衣柜": "outfit",
+    "穿上": "equip",
+    "脱下": "unequip",
     "帮助": "help",
 }
 
@@ -108,6 +115,7 @@ HELP_LINES = (
     "· 「建设」捐材料共建永久装饰；心愿完成时参与者、成功奇遇各得1份材料；「纪念册」翻看历史合影",
     "· 「性格」由本轮照料习惯形成；「运动会」每周参加一次，选项目比拼鱼的状态",
     "· 「委托」查看本周全塘共同目标，照料自动累计；「周报」翻看最近八期已完成记录",
+    "· 「商店」用白饭/Token 买新年服饰，「换装」给大肥鱼换装；穿齐主推五件（财神帽、喜庆腮红、红围巾、红披风、小灯笼）切换全套盛装造型",
     "· 毕业出栏按贡献发放奖励；体重≥80 且心情≥60 且养成「大肥鱼」即可出栏",
     "· 饿太久或闷太久它会离家出走——记得常回来看看",
 )
@@ -636,7 +644,7 @@ class Pond:
     ) -> List[Button]:
         btns = self._daily_buttons(uid, exclude=exclude)
         btns.extend([
-            Button("🎮 小游戏", "养鱼 小游戏"),
+            Button("🏮 商店", "养鱼 商店"),
             Button("📚 更多", "养鱼 更多"),
         ])
         pr = self.state.pending_rescue
@@ -720,11 +728,11 @@ class Pond:
             user.rice >= self.cfg.wish.cost for user in group_users
         ):
             available.append("用白饭陪我许个愿")
-        if "养鱼 小游戏" in commands:
+        if "养鱼 更多" in commands:
             if not self.state.minigames_unlocked:
-                available.append("点小游戏先打开入口，再挑一种玩法试试看")
+                available.append("点更多里的小游戏先打开入口，再挑一种玩法试试看")
             else:
-                available.append("点小游戏看看猜鱼、寻宝或奇遇还能怎么玩")
+                available.append("点更多里的小游戏看看猜鱼、寻宝或奇遇还能怎么玩")
         if completed == "travel" and self.state.pending_travel is None and any(
             user.travel_tickets > 0 for user in group_users
         ):
@@ -825,6 +833,8 @@ class Pond:
             Button("🏆 排行", "养鱼 排行"),
             Button("📖 档案", "养鱼 档案"),
             Button("🐟 看看鱼塘", "养鱼"),
+            Button("🏮 新衣铺", "养鱼 商店"),
+            Button("🧥 换装", "养鱼 换装"),
         ]
         diary = self.state.daily_diary or {}
         today = time.strftime("%Y-%m-%d", time.localtime(self.clock()))
@@ -1065,12 +1075,17 @@ class Pond:
         )
         if st.pending_adventure:
             r.lines.append(
-                f"🌊 {st.pending_adventure['name']}的奇遇进行中，点「小游戏 → 鱼塘奇遇」查看。"
+                f"🌊 {st.pending_adventure['name']}的奇遇进行中，点「更多 → 小游戏 → 鱼塘奇遇」查看。"
             )
         me = self.state.users.get(uid)
         if me:
             r.lines.append(f"你的道具：白饭 {me.rice} · Token {me.tokens} · 绝版海苔 {me.snacks}")
             r.lines.append(f"游历机会：{me.travel_tickets} 次（签到存满 {self.cfg.sign.ticket_cap} 次后不再新增，旧机会保留）")
+        outfit = costumes.normalize_outfit(getattr(st, "outfit", None))
+        if outfit:
+            r.lines.append("🏮 当前装扮：" + costumes.outfit_summary(outfit))
+        else:
+            r.lines.append("🏮 当前装扮：还没换装，发「商店」逛逛新衣铺")
         pr = st.pending_rescue
         if pr and st.status == "alive":
             r.lines.append(
@@ -2673,6 +2688,410 @@ class Pond:
         self.state.round_events.append(text)
         self.state.round_events[:] = self.state.round_events[-6:]
 
+    # -------------------------------------------------- 新衣铺与换装
+    @staticmethod
+    def _costume_buttons_back() -> List[Button]:
+        return [Button("↩ 回新衣铺", "养鱼 商店"), Button("📖 更多", "养鱼 更多")]
+
+    def _wallet_text(self, user: UserInfo) -> str:
+        return f"白饭 {user.rice} · Token {user.tokens}"
+
+    @staticmethod
+    def _parse_slot(text: str) -> Optional[str]:
+        value = (text or "").strip()
+        for key, slot_name in costumes.SLOTS:
+            if value in (key, slot_name):
+                return key
+        return None
+
+    def _shop_menu_buttons(self) -> List[Button]:
+        buttons = [Button(slot_name, f"养鱼 商店 {slot_name}") for _, slot_name in costumes.SLOTS]
+        buttons.append(Button("🧥 换装", "养鱼 换装"))
+        buttons.append(Button("📖 更多", "养鱼 更多"))
+        return buttons
+
+    def _shop_home(self, user: UserInfo) -> ActionResult:
+        owned = set(user.wardrobe)
+        outfit = costumes.normalize_outfit(self.state.outfit)
+        featured_owned = sum(1 for item in costumes.FEATURED.values() if item in owned)
+        featured_worn = sum(
+            1 for slot, item in costumes.FEATURED.items() if outfit.get(slot) == item
+        )
+        lines = [
+            f"新衣铺开张啦！用白饭和 Token 给大肥鱼添新衣。当前余额：{self._wallet_text(user)}",
+            "每个部位同时只能穿一件，换装免费，衣柜永久保留、换鱼也不丢。",
+            f"🏮 当前装扮：{costumes.outfit_summary(outfit) if outfit else '还没换装'}",
+            "主推五件套（" + "、".join(costumes.FEATURED_NAMES) + f"）：已拥有 {featured_owned}/5，"
+            f"已穿齐 {featured_worn}/5；五件穿齐可解锁全套盛装造型。",
+            "点一个部位看看在售服饰吧～",
+        ]
+        return ActionResult(
+            title="新衣铺",
+            lines=lines,
+            buttons=self._shop_menu_buttons(),
+            data={"outfit_preview": True},
+        )
+
+    def _shop_slot(self, user: UserInfo, slot: str) -> ActionResult:
+        slot_name = costumes.SLOT_NAMES[slot]
+        items = costumes.items_for_slot(slot)
+        owned = set(user.wardrobe)
+        outfit = costumes.normalize_outfit(self.state.outfit)
+        lines = [
+            f"{slot_name}·共 {len(items)} 件；当前余额：{self._wallet_text(user)}",
+            "未拥有的点按钮就能买，已拥有的可以点「穿上」。",
+        ]
+        buttons: List[Button] = []
+        for costume in items:
+            price = costumes.price_text(costume)
+            if costume.id in owned:
+                if outfit.get(slot) == costume.id:
+                    lines.append(f"· {costume.name}（{price}）—— 正穿在身上｜{costume.desc}")
+                else:
+                    lines.append(f"· {costume.name}（{price}）—— 已拥有｜{costume.desc}")
+                    buttons.append(
+                        Button(f"穿上{costume.name}", f"养鱼 穿上 {costume.name}")
+                    )
+            else:
+                lines.append(f"· {costume.name}（{price}）｜{costume.desc}")
+                buttons.append(
+                    Button(f"买{costume.name}", f"养鱼 商店 买 {costume.name}")
+                )
+        buttons.extend(self._costume_buttons_back())
+        return ActionResult(
+            title=f"新衣铺 · {slot_name}",
+            lines=lines,
+            buttons=buttons,
+            data={"outfit_preview": True},
+        )
+
+    def _shop_confirm(self, user: UserInfo, item_name: str) -> ActionResult:
+        costume = costumes.BY_NAME.get(item_name)
+        if costume is None:
+            return ActionResult(
+                ok=False,
+                title="没有这件衣服",
+                lines=[
+                    f"新衣铺里没有「{item_name or '（空）'}」这件。",
+                    "可以发「养鱼 商店」看看在售服饰。",
+                ],
+                buttons=self._shop_menu_buttons(),
+                data={"outfit_preview": True},
+            )
+        if costume.id in user.wardrobe:
+            return ActionResult(
+                ok=False,
+                title="已经拥有",
+                lines=[f"「{costume.name}」已经在你的衣柜里啦，直接换上就好。"],
+                buttons=[
+                    Button(f"穿上{costume.name}", f"养鱼 穿上 {costume.name}"),
+                    Button("↩ 回新衣铺", "养鱼 商店"),
+                ],
+                data={"outfit_preview": True},
+            )
+        unit = "白饭" if costume.currency == "rice" else "Token"
+        wallet = user.rice if costume.currency == "rice" else user.tokens
+        if wallet < costume.price:
+            return ActionResult(
+                ok=False,
+                title="余额不够",
+                lines=[
+                    f"「{costume.name}」要 {unit}×{costume.price}，你现在只有 {unit}×{wallet}。",
+                    "签到、钓鱼、游历、许愿都能攒资源～",
+                ],
+                buttons=[
+                    Button("↩ 回新衣铺", "养鱼 商店"),
+                    Button("📅 签到", "养鱼 签到"),
+                    Button("🎣 钓鱼", "养鱼 钓鱼"),
+                ],
+                data={"outfit_preview": True},
+            )
+        lines = [
+            f"确认花 {unit}×{costume.price} 买下「{costume.name}」"
+            f"（{costumes.SLOT_NAMES[costume.slot]}·{costume.rarity}）吗？",
+            costume.desc,
+            f"买下后余额：{unit}×{wallet - costume.price}；衣柜永久保留，换鱼也不丢。",
+        ]
+        return ActionResult(
+            title="确认购买",
+            lines=lines,
+            buttons=[
+                Button("✅ 确认购买", f"养鱼 商店 确认 {costume.name}"),
+                Button("🤔 再想想", f"养鱼 商店 {costumes.SLOT_NAMES[costume.slot]}"),
+            ],
+            data={"outfit_preview": True},
+        )
+
+    def _shop_buy(self, user: UserInfo, item_name: str) -> ActionResult:
+        costume = costumes.BY_NAME.get(item_name)
+        if costume is None:
+            return ActionResult(
+                ok=False,
+                title="没有这件衣服",
+                lines=[f"新衣铺里没有「{item_name or '（空）'}」这件。"],
+                buttons=self._shop_menu_buttons(),
+                data={"outfit_preview": True},
+            )
+        if costume.id in user.wardrobe:
+            return ActionResult(
+                ok=False,
+                title="已经拥有",
+                lines=[f"「{costume.name}」已经在你的衣柜里啦，不用重复购买。"],
+                buttons=[
+                    Button(f"穿上{costume.name}", f"养鱼 穿上 {costume.name}"),
+                    Button("↩ 回新衣铺", "养鱼 商店"),
+                ],
+                data={"outfit_preview": True},
+            )
+        if costume.currency == "rice":
+            if user.rice < costume.price:
+                return ActionResult(
+                    ok=False,
+                    title="余额不够",
+                    lines=[f"白饭不够买「{costume.name}」：需要 {costume.price}，现在 {user.rice}。"],
+                    buttons=[Button("↩ 回新衣铺", "养鱼 商店"), Button("📅 签到", "养鱼 签到")],
+                    data={"outfit_preview": True},
+                )
+            user.rice -= costume.price
+        else:
+            if user.tokens < costume.price:
+                return ActionResult(
+                    ok=False,
+                    title="余额不够",
+                    lines=[f"Token 不够买「{costume.name}」：需要 {costume.price}，现在 {user.tokens}。"],
+                    buttons=[Button("↩ 回新衣铺", "养鱼 商店"), Button("🎣 钓鱼", "养鱼 钓鱼")],
+                    data={"outfit_preview": True},
+                )
+            user.tokens -= costume.price
+        user.wardrobe.append(costume.id)
+        lines = [
+            f"「{costume.name}」到手啦！已放进你的衣柜，换鱼也会保留。",
+            costume.flavor,
+            f"当前余额：{self._wallet_text(user)}",
+        ]
+        return ActionResult(
+            title="买好了",
+            lines=lines,
+            buttons=[
+                Button("👗 马上穿上", f"养鱼 穿上 {costume.name}"),
+                Button("↩ 回新衣铺", "养鱼 商店"),
+                Button("🧥 换装", "养鱼 换装"),
+            ],
+            data={"outfit_preview": True},
+        )
+
+    def _do_shop(self, uid: str, name: str, arg: Optional[str]) -> ActionResult:
+        self._touch()
+        if self.state.status == "ended":
+            return self._ended_more()
+        user = self._user(uid, name)
+        gate = self._nick_gate(user)
+        if gate is not None:
+            return gate
+        text = (arg or "").strip()
+        if not text:
+            return self._shop_home(user)
+        if text.startswith("买 "):
+            return self._shop_confirm(user, text[2:].strip())
+        if text.startswith("确认 "):
+            return self._shop_buy(user, text[3:].strip())
+        slot = self._parse_slot(text)
+        if slot:
+            return self._shop_slot(user, slot)
+        return ActionResult(
+            ok=False,
+            title="新衣铺",
+            lines=[
+                "没看明白要买哪件。可以点下面的部位按钮逛逛，或发「养鱼 商店 买 商品名」。",
+                f"当前余额：{self._wallet_text(user)}",
+            ],
+            buttons=self._shop_menu_buttons(),
+            data={"outfit_preview": True},
+        )
+
+    def _do_outfit(self, uid: str, name: str, arg: Optional[str]) -> ActionResult:
+        self._touch()
+        if self.state.status == "ended":
+            return self._ended_more()
+        user = self._user(uid, name)
+        gate = self._nick_gate(user)
+        if gate is not None:
+            return gate
+        outfit = costumes.normalize_outfit(self.state.outfit)
+        slot = self._parse_slot(arg or "")
+        if slot:
+            return self._outfit_slot(user, slot, outfit)
+        owned = set(user.wardrobe)
+        lines = ["试衣间开张～这是大肥鱼现在的装扮，点部位就能换上你衣柜里的服饰。"]
+        for key, slot_name in costumes.SLOTS:
+            costume = costumes.BY_ID.get(outfit.get(key, ""))
+            owned_count = sum(1 for item in costumes.items_for_slot(key) if item.id in owned)
+            lines.append(
+                f"{slot_name}：{costume.name if costume else '—'}"
+                f"（你已拥有 {owned_count}/{len(costumes.items_for_slot(key))}）"
+            )
+        if costumes.is_full_set(outfit):
+            lines.append("🎉 主推五件套穿齐，当前展示的是「全套盛装」造型！")
+        else:
+            lines.append(
+                "套装提示：" + " + ".join(costumes.FEATURED_NAMES) + " 穿齐可解锁全套盛装。"
+            )
+        if not outfit:
+            lines.append("还没换过装？先去新衣铺逛逛，或者点部位试试衣柜里的衣服。")
+        buttons = [Button(slot_name, f"养鱼 换装 {slot_name}") for _, slot_name in costumes.SLOTS]
+        buttons += [Button("🏮 新衣铺", "养鱼 商店"), Button("📖 更多", "养鱼 更多")]
+        return ActionResult(
+            title="换装试衣间",
+            lines=lines,
+            buttons=buttons,
+            data={"outfit_preview": True},
+        )
+
+    def _outfit_slot(self, user: UserInfo, slot: str, outfit: Dict[str, str]) -> ActionResult:
+        slot_name = costumes.SLOT_NAMES[slot]
+        owned = set(user.wardrobe)
+        items = [costume for costume in costumes.items_for_slot(slot) if costume.id in owned]
+        if not items:
+            return ActionResult(
+                ok=False,
+                title=f"换装 · {slot_name}",
+                lines=[f"你在{slot_name}还没有衣服。", "去新衣铺看看新年服饰吧～"],
+                buttons=[Button("🏮 新衣铺", "养鱼 商店"), Button("↩ 回试衣间", "养鱼 换装")],
+                data={"outfit_preview": True},
+            )
+        current = outfit.get(slot, "")
+        current_name = costumes.BY_ID[current].name if current in costumes.BY_ID else "—"
+        lines = [f"{slot_name}·你已拥有 {len(items)} 件；当前：{current_name}"]
+        buttons: List[Button] = []
+        for costume in items:
+            if costume.id == current:
+                lines.append(f"· {costume.name}（已穿）｜{costume.desc}")
+            else:
+                lines.append(f"· {costume.name}｜{costume.desc}")
+                buttons.append(Button(f"穿上{costume.name}", f"养鱼 穿上 {costume.name}"))
+        if current:
+            buttons.append(Button(f"脱下{slot_name}", f"养鱼 脱下 {slot_name}"))
+        buttons += [Button("↩ 回试衣间", "养鱼 换装"), Button("🏮 新衣铺", "养鱼 商店")]
+        return ActionResult(
+            title=f"换装 · {slot_name}",
+            lines=lines,
+            buttons=buttons,
+            data={"outfit_preview": True},
+        )
+
+    def _do_equip(self, uid: str, name: str, arg: Optional[str]) -> ActionResult:
+        self._touch()
+        if self.state.status == "ended":
+            return self._ended_more()
+        user = self._user(uid, name)
+        gate = self._nick_gate(user)
+        if gate is not None:
+            return gate
+        target = (arg or "").strip()
+        costume = costumes.BY_NAME.get(target)
+        if costume is None:
+            return ActionResult(
+                ok=False,
+                title="没找到这件衣服",
+                lines=[
+                    f"没有叫「{target or '（空）'}」的服饰。",
+                    "可以点下面的「换装」看看能穿什么。",
+                ],
+                buttons=[Button("🧥 换装", "养鱼 换装"), Button("🏮 新衣铺", "养鱼 商店")],
+                data={"outfit_preview": True},
+            )
+        if costume.id not in user.wardrobe:
+            slot_name = costumes.SLOT_NAMES[costume.slot]
+            return ActionResult(
+                ok=False,
+                title="还没有这件衣服",
+                lines=[
+                    f"「{costume.name}」还没入手，去新衣铺看看（{costumes.price_text(costume)}）。"
+                ],
+                buttons=[
+                    Button("🏮 新衣铺", "养鱼 商店"),
+                    Button(f"看{slot_name}", f"养鱼 商店 {slot_name}"),
+                ],
+                data={"outfit_preview": True},
+            )
+        outfit = costumes.normalize_outfit(self.state.outfit)
+        if outfit.get(costume.slot) == costume.id:
+            return ActionResult(
+                ok=False,
+                title="已经穿着啦",
+                lines=[f"大肥鱼身上正穿着「{costume.name}」呢。", costume.flavor],
+                buttons=[Button("🧥 换装", "养鱼 换装"), Button("🏮 新衣铺", "养鱼 商店")],
+                data={"outfit_preview": True},
+            )
+        outfit[costume.slot] = costume.id
+        self.state.outfit = outfit
+        slot_name = costumes.SLOT_NAMES[costume.slot]
+        lines = [f"{user.display_name}给大肥鱼换上了「{costume.name}」（{slot_name}）。", costume.flavor]
+        if costumes.is_full_set(outfit):
+            lines.append("🎉 主推五件套穿齐！大肥鱼换上了全套盛装造型，快看看效果～")
+        buttons = [
+            Button("🧥 换装", "养鱼 换装"),
+            Button(f"脱下{slot_name}", f"养鱼 脱下 {slot_name}"),
+            Button("🏮 新衣铺", "养鱼 商店"),
+        ]
+        return ActionResult(
+            title=f"换装 · {costume.name}",
+            lines=lines,
+            buttons=buttons,
+            data={"outfit_preview": True},
+        )
+
+    def _do_unequip(self, uid: str, name: str, arg: Optional[str]) -> ActionResult:
+        self._touch()
+        if self.state.status == "ended":
+            return self._ended_more()
+        user = self._user(uid, name)
+        gate = self._nick_gate(user)
+        if gate is not None:
+            return gate
+        outfit = costumes.normalize_outfit(self.state.outfit)
+        slot = self._parse_slot(arg or "")
+        if slot is None:
+            wearing = [
+                Button(
+                    f"脱下{costumes.SLOT_NAMES[key]}",
+                    f"养鱼 脱下 {costumes.SLOT_NAMES[key]}",
+                )
+                for key in costumes.SLOT_KEYS
+                if key in outfit
+            ]
+            lines = [
+                "想脱哪一件？点下面按钮就行。"
+                if wearing
+                else "大肥鱼现在什么都没穿，不用脱啦～"
+            ]
+            buttons = wearing + [Button("🧥 换装", "养鱼 换装"), Button("🏮 新衣铺", "养鱼 商店")]
+            return ActionResult(
+                ok=False,
+                title="换装",
+                lines=lines,
+                buttons=buttons,
+                data={"outfit_preview": True},
+            )
+        if slot not in outfit:
+            return ActionResult(
+                ok=False,
+                title="这个部位没穿衣服",
+                lines=[f"{costumes.SLOT_NAMES[slot]}空着呢。"],
+                buttons=[Button("🧥 换装", "养鱼 换装"), Button("🏮 新衣铺", "养鱼 商店")],
+                data={"outfit_preview": True},
+            )
+        old = costumes.BY_ID.get(outfit.pop(slot))
+        self.state.outfit = outfit
+        old_name = old.name if old else "服饰"
+        lines = [f"把「{old_name}」脱下来收回衣柜了。"]
+        return ActionResult(
+            title="换装",
+            lines=lines,
+            buttons=[Button("🧥 换装", "养鱼 换装"), Button("🏮 新衣铺", "养鱼 商店")],
+            data={"outfit_preview": True},
+        )
+
     def _do_build(self, uid: str, name: str, arg: Optional[str]) -> ActionResult:
         self._touch()
         user = self._user(uid, name)
@@ -2746,6 +3165,7 @@ class Pond:
             {
                 "fish": self.state.fish.to_dict(),
                 "decorations": self.state.decorations,
+                "outfit": self.state.outfit,
                 "personality": self._personality(),
                 "participants": [
                     {"uid": uid, "name": self.state.users[uid].display_name, **stats}
@@ -2882,7 +3302,7 @@ class Pond:
             title="新的一生",
             lines=[
                 actions.choice(self.rng, actions.NEW_FISH),
-                f"这一尾叫「{fish.name}」。档案、白饭、Token、海苔、材料和装饰都还在，接着加油！",
+                f"这一尾叫「{fish.name}」。档案、白饭、Token、海苔、材料、装饰、衣柜和装扮都还在，接着加油！",
             ],
         )
         r.buttons = self._main_buttons()

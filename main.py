@@ -36,9 +36,15 @@ if str(PLUGIN_DIR) not in sys.path:
 # 不允许"静默半残"运行。
 import inspect as _inspect  # noqa: E402
 
-from game import COMMANDS, GameConfig, JsonStore, Pond, load_or_create  # noqa: E402
+from game import COMMANDS, GameConfig, JsonStore, Pond, costumes, load_or_create  # noqa: E402
 from game.decorations import completed
-from render import render_card_png, render_fish_png, render_markdown, render_plain  # noqa: E402
+from render import (  # noqa: E402
+    render_card_png,
+    render_chibi_card_png,
+    render_fish_png,
+    render_markdown,
+    render_plain,
+)
 from render import stickers as sticker_src  # noqa: E402
 from render.fishimg import render_memorial_png
 
@@ -105,7 +111,7 @@ _HAS_BUTTONS = all(c is not None for c in (ActionRow, Button, CallbackAction))
 # ---------------------------------------------------------------- 常量
 _ACTION_KEYS = tuple(sorted((key for key in COMMANDS if key != "养鱼"), key=len, reverse=True))
 _BASE_CMDS = set(COMMANDS) | {"养鱼"}
-_SAFE_BARE_ALIASES = {"投喂", "加餐", "逗鱼", "净水", "玩耍", "称重", "出栏", "再养一条"}
+_SAFE_BARE_ALIASES = {"投喂", "加餐", "逗鱼", "净水", "玩耍", "称重", "出栏", "再养一条", "商店", "换装"}
 _ALIAS_NAMES = _SAFE_BARE_ALIASES | {
     f"{prefix}{key}" for key in _BASE_CMDS for prefix in ("/", "#")
 }
@@ -723,13 +729,33 @@ class DaFeiYuPlugin(Star):
                     pass
             elif pond.state.users.get(uid) and pond.state.users[uid].nick_set:
                 self._pending.pop((session, uid), None)
-            # ① 贴图原图直发（不合成背景）；交互事件不发图
+            # ① 换装展示卡（换装/商店/穿衣结果，及已穿服饰时的面板）；纪念图；其余走贴图
             get_interaction = getattr(event, "get_button_interaction", None)
             interaction = get_interaction() if callable(get_interaction) else None
-            if self._send_image and Image is not None and interaction is None:
+            outfit_now = costumes.normalize_outfit(getattr(pond.state, "outfit", None))
+            prefer_chibi = bool(result.data.get("outfit_preview")) or (
+                result.event == "panel" and bool(outfit_now)
+            )
+            send_photo = self._send_image and Image is not None and (
+                interaction is None or prefer_chibi
+            )
+            if send_photo:
                 try:
                     image_key = hashlib.md5(session.encode("utf-8")).hexdigest()[:10]
-                    if result.data.get("memorial"):
+                    if prefer_chibi:
+                        outfit_tag = hashlib.md5(
+                            repr(sorted(outfit_now.items())).encode("utf-8")
+                        ).hexdigest()[:8]
+                        card_lines = [result.title, *result.lines] if result.title else list(result.lines)
+                        card_lines = [str(line) for line in card_lines if str(line).strip()][:9]
+                        custom = await asyncio.to_thread(
+                            render_chibi_card_png,
+                            pond.state,
+                            card_lines,
+                            str(self._image_dir / f"{image_key}-outfit-{outfit_tag}.png"),
+                            pond.cfg,
+                        )
+                    elif result.data.get("memorial"):
                         custom = await asyncio.to_thread(
                             render_memorial_png,
                             result.data["memorial"],
@@ -787,6 +813,7 @@ class DaFeiYuPlugin(Star):
                     elif sub in {
                         "猜鱼", "寻宝", "奇遇", "游历", "更多", "建设", "装修",
                         "纪念册", "合影", "运动会", "性格", "委托", "周报",
+                        "商店", "服饰", "换装", "试衣间", "衣柜", "穿上", "脱下",
                     }:
                         arg = remainder or None
                     break
@@ -825,8 +852,8 @@ class DaFeiYuPlugin(Star):
                     reward = await asyncio.to_thread(pond.chat_reward, uid, sender_name)
                 if reward:
                     item = "白饭" if reward == "rice" else "Token"
-                    notice = f"大肥鱼和你聊的很开心，意外获得了 {item} ×1！"
-                    notice += "发送「/养鱼」打开面板，继续使用道具陪我玩吧～"
+                    notice = f"大肥鱼和你聊得很开心，意外获得了 {item} ×1！"
+                    notice += "发送「养鱼」打开鱼塘面板，或发「商店」逛逛新衣铺，给大肥鱼挑件新年新衣吧～"
                     reward_notice = {"uid": uid, "name": sender_name, "text": notice}
                     if getattr(event, "is_at_or_wake_command", False):
                         event.set_extra("dafeiyu_chat_reward_notice", reward_notice)
