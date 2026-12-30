@@ -36,17 +36,48 @@ if str(PLUGIN_DIR) not in sys.path:
 # 不允许"静默半残"运行。
 import inspect as _inspect  # noqa: E402
 
-from game import COMMANDS, GameConfig, JsonStore, Pond, costumes, load_or_create  # noqa: E402
-from game.decorations import completed
-from render import (  # noqa: E402
-    render_card_png,
-    render_chibi_card_png,
-    render_fish_png,
-    render_markdown,
-    render_plain,
-)
-from render import stickers as sticker_src  # noqa: E402
-from render.fishimg import render_memorial_png
+# 插件在 AstrBot 中以 data.plugins.<目录名>.main 加载（__package__ 非空）：
+# 子模块必须用包内相对导入挂在 data.plugins.<目录名>.* 下。AstrBot 热更新/卸载
+# 只清理该前缀的模块；若用顶层 from game / from render，旧模块会滞留在
+# sys.modules 里，更新后的 main.py 会导入到上一版的旧模块（新增导出直接 ImportError）。
+if __package__:
+    from .game import (  # noqa: E402
+        COMMANDS,
+        GameConfig,
+        JsonStore,
+        Pond,
+        costumes,
+        load_or_create,
+    )
+    from .game.decorations import completed  # noqa: E402
+    from .render import (  # noqa: E402
+        render_card_png,
+        render_chibi_card_png,
+        render_fish_png,
+        render_markdown,
+        render_plain,
+    )
+    from .render import stickers as sticker_src  # noqa: E402
+    from .render.fishimg import render_memorial_png  # noqa: E402
+else:
+    from game import (  # noqa: E402
+        COMMANDS,
+        GameConfig,
+        JsonStore,
+        Pond,
+        costumes,
+        load_or_create,
+    )
+    from game.decorations import completed  # noqa: E402
+    from render import (  # noqa: E402
+        render_card_png,
+        render_chibi_card_png,
+        render_fish_png,
+        render_markdown,
+        render_plain,
+    )
+    from render import stickers as sticker_src  # noqa: E402
+    from render.fishimg import render_memorial_png  # noqa: E402
 
 if "scene" not in _inspect.signature(render_card_png).parameters:
     raise RuntimeError(

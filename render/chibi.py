@@ -14,7 +14,10 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
-from game import costumes
+if __package__ and "." in __package__:
+    from ..game import costumes
+else:
+    from game import costumes
 
 ASSET_DIR = Path(__file__).resolve().parent.parent / "assets" / "chibi"
 

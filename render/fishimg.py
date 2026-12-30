@@ -9,8 +9,20 @@ import random
 import re
 from pathlib import Path
 
-from game.config import GameConfig
-from game.growth import level_from_exp, stage_name
+if __package__ and "." in __package__:
+    # 嵌套包（AstrBot 以 data.plugins.<插件>.render.fishimg 加载）：用相对导入，
+    # 让子模块挂在同一插件包前缀下，热更新时能被 AstrBot 一并清理
+    from ..game.config import GameConfig
+    from ..game.decorations import completed
+    from ..game.engine import memorial_lines
+    from ..game.growth import level_from_exp, stage_name
+    from ..game.state import FishState, PondState
+else:
+    from game.config import GameConfig
+    from game.decorations import completed
+    from game.engine import memorial_lines
+    from game.growth import level_from_exp, stage_name
+    from game.state import FishState, PondState
 
 _W = 640
 _SCENE_H = 360
@@ -156,7 +168,7 @@ def _draw_scene(d, img, state, rng, cfg, y_off, custom_img, force_chibi=False):
         chibi = None
         outfit = getattr(state, "outfit", None)
         if not custom_img and (force_chibi or outfit):
-            from render import chibi as chibi_mod
+            from . import chibi as chibi_mod
 
             if chibi_mod.available():
                 chibi = chibi_mod.compose(outfit if outfit else {})
@@ -298,7 +310,6 @@ def _draw_sign(d, y_off):
 
 
 def _draw_decorations(d, decorations, bottom):
-    from game.decorations import completed
     built = completed(decorations)
     if "水草角" in built:
         for x, height in ((42, 90), (62, 120), (82, 74), (102, 102)):
@@ -320,8 +331,6 @@ def _draw_decorations(d, decorations, bottom):
 
 
 def render_memorial_png(page, out_path, config=None):
-    from game.engine import memorial_lines
-    from game.state import FishState, PondState
     snapshot = page.get("memorial")
     if snapshot is None:
         return render_card_png(PondState(), ["鱼塘纪念册", *memorial_lines(page)], out_path, scene=False)

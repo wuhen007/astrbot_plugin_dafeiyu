@@ -1,5 +1,10 @@
 # 更新日志
 
+## 2.5.1
+
+- 修复热更新时可能出现的 `ImportError: cannot import name 'render_chibi_card_png' from 'render'`：插件在 AstrBot 内以 `data.plugins.<插件目录>.*` 包内相对导入加载子模块，不再复用旧版遗留在 `sys.modules` 的顶层 `game`/`render`；更新或卸载时 AstrBot 可按插件前缀整包清理，热更新不再回滚。
+- 独立运行与测试时的顶层导入方式保持兼容。
+
 ## 2.5.0
 
 - 新增「新衣铺」：用白饭、Token 购买新年服饰，分头饰、面饰、颈饰、衣装、挂饰五个部位，共 18 件，纯外观不加属性；价格集中在 `game/costumes.py`。

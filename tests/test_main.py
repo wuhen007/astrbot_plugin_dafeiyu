@@ -241,6 +241,48 @@ def _open_minigames(plugin, event=None):
     plugin._get_pond(event).handle(event.get_sender_id(), event.get_sender_name(), "小游戏")
 
 
+def test_package_import_works_with_stale_top_level_modules(monkeypatch):
+    """回归：AstrBot 热更新只清理 data.plugins.<插件名>* 前缀的模块。
+
+    旧版以顶层 game/render 导入后，这两个模块会一直留在 sys.modules；
+    新版以 data.plugins.astrbot_plugin_dafeiyu.main 加载时必须走包内相对导入，
+    否则会命中旧 render（缺少新导出）而 ImportError，导致更新回滚。
+    """
+    _stub_astrbot(monkeypatch)
+    pkg = "data.plugins.astrbot_plugin_dafeiyu"
+    stale_render = types.ModuleType("render")
+    stale_render.render_card_png = lambda *a, **k: None
+    stale_game = types.ModuleType("game")
+    monkeypatch.setitem(sys.modules, "render", stale_render)
+    monkeypatch.setitem(sys.modules, "game", stale_game)
+
+    data_pkg = types.ModuleType("data")
+    data_pkg.__path__ = []
+    plugins_pkg = types.ModuleType("data.plugins")
+    plugins_pkg.__path__ = []
+    plugin_pkg = types.ModuleType(pkg)
+    plugin_pkg.__path__ = [str(ROOT)]
+    monkeypatch.setitem(sys.modules, "data", data_pkg)
+    monkeypatch.setitem(sys.modules, "data.plugins", plugins_pkg)
+    monkeypatch.setitem(sys.modules, pkg, plugin_pkg)
+
+    try:
+        mod = importlib.import_module(pkg + ".main")
+        assert callable(mod.render_chibi_card_png)
+        assert mod.render_chibi_card_png.__module__.startswith(pkg + ".")
+        assert sys.modules["render"] is stale_render  # 旧顶层模块不被使用或覆盖
+        # 模拟 AstrBot 清理该插件前缀后重新加载
+        for name in [k for k in sys.modules if k.startswith(pkg + ".")]:
+            sys.modules.pop(name, None)
+        mod2 = importlib.import_module(pkg + ".main")
+        assert callable(mod2.render_chibi_card_png)
+        assert mod2.render_chibi_card_png.__module__.startswith(pkg + ".")
+    finally:
+        for name in [k for k in sys.modules if k == pkg or k.startswith(pkg + ".")]:
+            if name != pkg:
+                sys.modules.pop(name, None)
+
+
 # ---------------------------------------------------------------- 测试
 def test_group_chat_reward_requires_mention_or_name(plugin, monkeypatch):
     main, p, tmp = plugin
